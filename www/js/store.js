@@ -1,0 +1,408 @@
+// App state: settings, the workbench draft, the image library and the generation queue.
+import * as db from './db.js';
+import * as nai from './nai.js';
+import { DEFAULT_DRAFT, normalizeDraft, MODELS } from './models.js';
+import { readPngDeep, summaryFromMeta, searchTagsFromText, metaToDraft } from './png.js';
+import { keepScreenOn, bytesToBase64 } from './native.js';
+
+export const DEFAULT_SETTINGS = {
+  connection: 'official',
+  token: '',
+  relayUrl: '',
+  relayKey: '',
+  confirmCost: true,
+  keepAwake: true,
+  theme: 'dark',
+  promptMode: 'chips',
+  showTranslation: true,
+  autoSave: true,
+};
+
+const listeners = new Map();
+export function on(event, fn) {
+  if (!listeners.has(event)) listeners.set(event, new Set());
+  listeners.get(event).add(fn);
+  return () => listeners.get(event).delete(fn);
+}
+export function emit(event, data) {
+  for (const fn of listeners.get(event) || []) {
+    try {
+      fn(data);
+    } catch (e) {
+      console.error(e);
+    }
+  }
+}
+
+export const state = {
+  settings: { ...DEFAULT_SETTINGS },
+  draft: structuredClone(DEFAULT_DRAFT),
+  images: [],
+  collections: [],
+  materials: [],
+  subscription: null,
+  queue: [],
+  running: false,
+  stageId: null,
+};
+
+export async function init() {
+  state.settings = { ...DEFAULT_SETTINGS, ...(await db.kvGet('settings', {})) };
+  state.draft = normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...(await db.kvGet('draft', {})) });
+  state.subscription = await db.kvGet('subscription', null);
+  state.images = (await db.all('images')).sort((a, b) => b.createdAt - a.createdAt);
+  state.collections = (await db.all('collections')).sort((a, b) => a.createdAt - b.createdAt);
+  state.materials = (await db.all('materials')).sort((a, b) => a.createdAt - b.createdAt);
+  state.stageId = (await db.kvGet('stageId', null)) || state.images.find((i) => !i.trashed)?.id || null;
+}
+
+export async function saveSettings(patch) {
+  Object.assign(state.settings, patch);
+  await db.kvSet('settings', state.settings);
+  emit('settings', state.settings);
+}
+
+let draftTimer;
+export function setDraft(patch, { silent = false } = {}) {
+  Object.assign(state.draft, patch);
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => db.kvSet('draft', state.draft), 300);
+  if (!silent) emit('draft', state.draft);
+}
+export function replaceDraft(draft) {
+  state.draft = normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...structuredClone(draft) });
+  db.kvSet('draft', state.draft);
+  emit('draft', state.draft);
+  emit('draft:replace', state.draft);
+}
+
+// ---------- library ----------
+
+const urlCache = new Map();
+export async function blobs(id) {
+  return db.get('blobs', id);
+}
+export async function thumbUrl(id) {
+  if (urlCache.has(id)) return urlCache.get(id);
+  const b = await db.get('blobs', id);
+  if (!b) return '';
+  const url = URL.createObjectURL(b.thumb || b.png);
+  urlCache.set(id, url);
+  return url;
+}
+export async function fullUrl(id) {
+  const b = await db.get('blobs', id);
+  return b ? URL.createObjectURL(b.png) : '';
+}
+export async function pngBytes(id) {
+  const b = await db.get('blobs', id);
+  return b ? new Uint8Array(await b.png.arrayBuffer()) : null;
+}
+
+export function imageById(id) {
+  return state.images.find((i) => i.id === id);
+}
+
+/** Stores a PNG in the library. extra: {source, draft, picks, name, parentId} */
+export async function addImage(png, extra = {}) {
+  const bytes = png instanceof Uint8Array ? png : new Uint8Array(await png.arrayBuffer());
+  const blob = new Blob([bytes], { type: 'image/png' });
+  const info = (await readPngDeep(bytes)) || {};
+  const sum = summaryFromMeta(info);
+  const { thumb, width, height } = await nai.makeThumb(blob);
+  const record = {
+    id: db.uid('img_'),
+    createdAt: Date.now(),
+    name: extra.name || '',
+    width,
+    height,
+    model: sum.model || extra.draft?.model || '',
+    medium: sum.medium,
+    seed: sum.seed ?? extra.seed ?? null,
+    prompt: sum.prompt || '',
+    negative: sum.negative || '',
+    characters: sum.characters || [],
+    steps: sum.steps,
+    scale: sum.scale,
+    sampler: sum.sampler,
+    hasMeta: !!info.comment || !!info.text?.Description,
+    source: extra.source || 'import',
+    draft: extra.draft ? structuredClone(extra.draft) : null,
+    picks: extra.picks || [],
+    parentId: extra.parentId || null,
+    favorite: false,
+    trashed: false,
+    collections: [],
+    tags: searchTagsFromText(sum.prompt, ...(sum.characters || [])),
+    size: bytes.length,
+  };
+  await db.saveImage(record, blob, thumb);
+  state.images.unshift(record);
+  emit('library', { added: record });
+  return record;
+}
+
+export async function updateImages(ids, patch) {
+  const set = new Set(ids);
+  const changed = [];
+  for (const img of state.images) {
+    if (!set.has(img.id)) continue;
+    Object.assign(img, typeof patch === 'function' ? patch(img) : patch);
+    changed.push(img);
+  }
+  await db.putMany('images', changed);
+  emit('library', { changed });
+}
+
+export async function deleteForever(ids) {
+  const set = new Set(ids);
+  await db.deleteImages(ids);
+  state.images = state.images.filter((i) => !set.has(i.id));
+  for (const id of ids) {
+    const u = urlCache.get(id);
+    if (u) URL.revokeObjectURL(u);
+    urlCache.delete(id);
+  }
+  emit('library', { removed: ids });
+}
+
+export async function imageToDraft(record) {
+  if (record.draft) return structuredClone(record.draft);
+  const bytes = await pngBytes(record.id);
+  const draft = metaToDraft(await readPngDeep(bytes));
+  return draft;
+}
+
+export async function addCollection(name) {
+  const c = { id: db.uid('col_'), name, createdAt: Date.now() };
+  await db.put('collections', c);
+  state.collections.push(c);
+  emit('collections');
+  return c;
+}
+export async function renameCollection(id, name) {
+  const c = state.collections.find((x) => x.id === id);
+  if (!c) return;
+  c.name = name;
+  await db.put('collections', c);
+  emit('collections');
+}
+export async function removeCollection(id) {
+  await db.del('collections', id);
+  state.collections = state.collections.filter((c) => c.id !== id);
+  await updateImages(
+    state.images.filter((i) => i.collections?.includes(id)).map((i) => i.id),
+    (img) => ({ collections: img.collections.filter((c) => c !== id) }),
+  );
+  emit('collections');
+}
+
+// ---------- materials ----------
+export async function saveMaterial(m) {
+  m.id ||= db.uid('mat_');
+  m.createdAt ||= Date.now();
+  await db.put('materials', m);
+  const i = state.materials.findIndex((x) => x.id === m.id);
+  if (i >= 0) state.materials[i] = m;
+  else state.materials.push(m);
+  emit('materials');
+  return m;
+}
+export async function deleteMaterial(id) {
+  await db.del('materials', id);
+  state.materials = state.materials.filter((m) => m.id !== id);
+  emit('materials');
+}
+export const pools = () => state.materials.filter((m) => m.kind === 'pool');
+
+// ---------- subscription ----------
+export async function refreshSubscription() {
+  const sub = await nai.subscription(state.settings);
+  state.subscription = sub;
+  await db.kvSet('subscription', sub);
+  emit('subscription', sub);
+  return sub;
+}
+
+// ---------- references ----------
+/** Reference images are kept in the blobs store under ref_ ids. */
+export async function storeReference(blob) {
+  const id = db.uid('ref_');
+  const { thumb, width, height } = await nai.makeThumb(blob, 320);
+  await db.put('blobs', { id, png: blob, thumb });
+  return { key: id, width, height };
+}
+export async function referenceBlob(key) {
+  if (!key) return null;
+  return (await db.get('blobs', key))?.png || null;
+}
+
+async function vibeCacheKey(ref, model) {
+  return `${ref.key}|${model}|${ref.info ?? 1}`;
+}
+
+export const helpers = {
+  get pools() {
+    return pools();
+  },
+  async baseImage(base, width, height, model) {
+    const blob = await referenceBlob(base.key);
+    if (!blob) throw new nai.ApiError('底图不见了，请重新选择');
+    return nai.prepareBaseImage(blob, width, height, model);
+  },
+  async vibeCached(ref, model) {
+    const row = await db.get('vibes', await vibeCacheKey(ref, model));
+    return row?.encoding || null;
+  },
+  async vibeEncoding(ref, model) {
+    const k = await vibeCacheKey(ref, model);
+    const row = await db.get('vibes', k);
+    if (row?.encoding) return row.encoding;
+    const blob = await referenceBlob(ref.key);
+    if (!blob) throw new nai.ApiError('Vibe 参考图不见了，请重新添加');
+    const image = await nai.referenceImage(blob);
+    const encoding = await nai.encodeVibe(state.settings, image, model, ref.info ?? 1);
+    await db.put('vibes', { id: k, encoding, createdAt: Date.now() });
+    return encoding;
+  },
+  async preciseImage(ref) {
+    const blob = await referenceBlob(ref.key);
+    if (!blob) throw new nai.ApiError('精确参考图不见了，请重新添加');
+    return nai.preciseImage(blob);
+  },
+};
+
+export async function estimateDraft(draft = state.draft, count = 1) {
+  const built = await nai.buildRequest(draft, helpers, { dryRun: true, seed: 1 });
+  return nai.estimate(built.request, state.subscription, count, built.pendingEncodes);
+}
+
+// ---------- generation queue ----------
+let jobSeq = 0;
+let currentAbort = null;
+
+export function enqueue(draft, count, seedBase = null) {
+  const jobs = [];
+  for (let i = 0; i < count; i++) {
+    jobs.push({
+      id: 'job' + ++jobSeq,
+      draft: structuredClone(draft),
+      seed: seedBase,
+      status: 'queued',
+      error: '',
+      createdAt: Date.now(),
+    });
+  }
+  state.queue.push(...jobs);
+  emit('queue');
+  run();
+  return jobs;
+}
+
+export function cancelQueued() {
+  for (const j of state.queue) if (j.status === 'queued') j.status = 'cancelled';
+  currentAbort?.abort();
+  emit('queue');
+}
+
+export function queueSummary() {
+  const active = state.queue.filter((j) => j.status === 'queued' || j.status === 'running');
+  const done = state.queue.filter((j) => j.status === 'done').length;
+  return { active: active.length, running: state.queue.find((j) => j.status === 'running'), done, total: state.queue.length };
+}
+
+async function run() {
+  if (state.running) return;
+  state.running = true;
+  if (state.settings.keepAwake) keepScreenOn(true);
+  try {
+    while (true) {
+      const job = state.queue.find((j) => j.status === 'queued');
+      if (!job) break;
+      job.status = 'running';
+      job.startedAt = Date.now();
+      emit('queue');
+      currentAbort = new AbortController();
+      try {
+        const built = await nai.buildRequest(job.draft, helpers, { seed: job.seed ?? undefined });
+        job.seedUsed = built.seed;
+        const png = await nai.generate(state.settings, built.request, { signal: currentAbort.signal });
+        const record = await addImage(png, {
+          source: 'generate',
+          draft: job.draft,
+          picks: built.picks,
+          seed: built.seed,
+        });
+        job.status = 'done';
+        job.imageId = record.id;
+        setStage(record.id);
+        emit('generated', record);
+        if (state.subscription && !built.request.model.includes('pending')) refreshSubscriptionQuietly();
+      } catch (e) {
+        job.status = e.message === '已取消' ? 'cancelled' : 'failed';
+        job.error = e.message;
+        emit('job-error', { job, error: e });
+        if (e.fatal) {
+          for (const j of state.queue) if (j.status === 'queued') {
+            j.status = 'cancelled';
+            j.error = '前一张失败，已停止';
+          }
+        }
+      } finally {
+        currentAbort = null;
+        emit('queue');
+      }
+    }
+  } finally {
+    state.running = false;
+    keepScreenOn(false);
+    // keep only the latest 50 finished jobs
+    const finished = state.queue.filter((j) => !['queued', 'running'].includes(j.status));
+    if (finished.length > 50) {
+      const drop = new Set(finished.slice(0, finished.length - 50));
+      state.queue = state.queue.filter((j) => !drop.has(j));
+    }
+    emit('queue');
+  }
+}
+
+let subTimer;
+function refreshSubscriptionQuietly() {
+  clearTimeout(subTimer);
+  subTimer = setTimeout(() => refreshSubscription().catch(() => {}), 1500);
+}
+
+export function setStage(id) {
+  state.stageId = id;
+  db.kvSet('stageId', id);
+  emit('stage', id);
+}
+
+/** Runs a one-off operation (director tool / upscale) and stores results in the library. */
+export async function runOperation(label, fn, parent, extra = {}) {
+  const job = { id: 'job' + ++jobSeq, label, status: 'running', createdAt: Date.now(), op: true };
+  state.queue.push(job);
+  emit('queue');
+  if (state.settings.keepAwake) keepScreenOn(true);
+  try {
+    const pngs = await fn();
+    let last;
+    for (const png of pngs) {
+      last = await addImage(png, { source: label, draft: parent?.draft || null, parentId: parent?.id, name: label, ...extra });
+    }
+    job.status = 'done';
+    job.imageId = last?.id;
+    if (last) setStage(last.id);
+    refreshSubscriptionQuietly();
+    return last;
+  } catch (e) {
+    job.status = 'failed';
+    job.error = e.message;
+    throw e;
+  } finally {
+    if (!state.running) keepScreenOn(false);
+    emit('queue');
+  }
+}
+
+export { MODELS, bytesToBase64 };

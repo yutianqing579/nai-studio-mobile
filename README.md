@@ -1,0 +1,75 @@
+<p align="center"><img src="docs/icon.png" width="96" alt=""></p>
+
+<h1 align="center">NAI 工作台（安卓版）</h1>
+
+<p align="center">在安卓手机上独立运行的 NovelAI 生图工作台：写提示词、生成、管理图库、局部重绘，不需要电脑。</p>
+
+> **原版说明**
+> 本项目是 **[NovelAI Prompt Studio](https://github.com/LBEILC/NovelAIPromptStudio)**（PC 桌面版，作者 **[LBEILC](https://github.com/LBEILC)**）的安卓移植版。
+> 功能设计、NovelAI 接口的请求格式、质量词与负面预设模板、Anlas 估算公式、局部重绘的区域与合成规则都参考自原版，并为手机重新编写。
+> 想在电脑上使用请前往原项目：<https://github.com/LBEILC/NovelAIPromptStudio>。
+> 本项目不是原作者发布的官方版本，问题请在本仓库反馈，不要打扰原作者。
+
+## 截图
+
+| 工作台 | 图库 | 图片详情 | 局部重绘 | 中文词典 |
+| --- | --- | --- | --- | --- |
+| <img src="docs/screenshots/workbench.png" width="160"> | <img src="docs/screenshots/library.png" width="160"> | <img src="docs/screenshots/detail.png" width="160"> | <img src="docs/screenshots/inpaint.png" width="160"> | <img src="docs/screenshots/dictionary.png" width="160"> |
+
+截图中的图片来自测试用的模拟接口。
+
+## 功能
+
+- **工作台**：V5 / V4.5 / V4 全部 6 个模型（含 V5 Full Medium）；Tag 卡片编辑（中文译文、权重、排序），也可切换成纯文本；输入中文或英文联想 Tag。
+- **多角色**：每个角色单独的正面/负面提示词，5×5 网格定位或交给 AI 定位。
+- **参数**：尺寸预设与自定义、质量词、负面预设、步数、CFG、Rescale、采样器、噪声计划、Seed 固定。
+- **参考图**：底图（图生图）、Vibe（自动编码并缓存）、精确参考。
+- **生成**：按官方客户端公式估算 Anlas，自动识别 Opus 免费范围；多张排队、可停止；随机池 `__池名__` 每张各抽一次。
+- **局部重绘**：手指涂出要重画的地方（画笔/橡皮/撤销，双指缩放移动），改提示词、调重绘强度；大图只重画涂抹附近并羽化贴回；结果另存新图。
+- **图库**：自动入库、瀑布流、按提示词或中文译文搜索、收藏、收藏集、回收站、多选。
+- **读图**：读取 NovelAI 原图里的提示词和参数（包括藏在透明通道里的副本），一键送回工作台；也能从相册等 App「分享」到本应用。
+- **修图**：放大，以及导演工具（去背景、线稿、草图、上色、换表情、去杂物）。
+- **词典**：内置 52,475 条中文 Tag，可自己改译文、加词条。
+- **素材**：常用片段、角色素材、随机池。
+- **其他**：保存到相册、分享、ZIP 备份与恢复、深浅色主题、NovelAI 官方或中转站连接。
+
+所有图片和数据只存在手机上；卸载应用会一起删除，换机或卸载前请先在「设置」里导出备份。
+
+## 安装与使用
+
+1. 在 [Releases](../../releases) 下载 APK 安装（需允许「安装未知来源应用」）。要求 Android 7.0 及以上。
+2. 设置 → 连接 → 填入 NovelAI 持久令牌（novelai.net → 用户设置 → 账户 → 获取持久 API 令牌），点「测试连接」。
+3. 回到工作台写提示词，点「生成」。
+
+## 构建
+
+不依赖 Android Studio 和 Gradle，只需要 JDK 11+、curl、unzip、zip：
+
+```bash
+./tools/fetch-tools.sh          # 下载 aapt2、android.jar、dx、apk 签名工具
+./build.sh                      # 用调试密钥签名，输出 build/NAI-Studio-Mobile.apk
+KEYSTORE=my.keystore KS_ALIAS=xxx KS_PASS=xxx ./build.sh   # 用自己的密钥签名
+```
+
+覆盖安装要求新旧 APK 使用同一个签名密钥。签名密钥不在仓库里，请自行妥善保管。
+
+## 目录
+
+- `android/`：原生外壳（WebView、网络请求、保存到相册、分享、文件选择）
+- `www/`：界面和全部逻辑（原生 JavaScript 模块，无框架）
+- `test/`：用模拟的 NovelAI 接口在浏览器里跑完整流程（Python + Playwright，`CHROME_PATH` 可指定浏览器）
+- `tools/fetch-tools.sh`：下载构建工具
+
+## 致谢与许可
+
+- 原版 **NovelAI Prompt Studio**，作者 [LBEILC](https://github.com/LBEILC)，GPL-3.0：<https://github.com/LBEILC/NovelAIPromptStudio>
+- 内置中文 Tag 词典派生自 [DanbooruSearchOnline](https://github.com/SuzumiyaAkizuki/DanbooruSearchOnline)（SuzumiyaAkizuki，GPL-3.0）
+- 图标 [RemixIcon](https://github.com/Remix-Design/RemixIcon)（Apache-2.0），压缩库 [fflate](https://github.com/101arrowz/fflate)（MIT）
+- 本项目由 [yutianqing579](https://github.com/yutianqing579) 与 Anthropic 的 AI 助手 **Claude** 共同完成
+
+本项目按 [GNU GPLv3](./LICENSE) 发布。与 NovelAI 官方无关；使用时请遵守 NovelAI 的服务条款。
+
+## 更新记录
+
+- **1.1.0**：新增局部重绘；读图支持透明通道里的隐藏信息；TaleAPI 中转站的重绘适配。
+- **1.0.0**：首个版本。

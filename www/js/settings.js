@@ -1,0 +1,303 @@
+// Settings: account / relay, generation, appearance, data backup, about.
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, segmented, toggle, field } from './ui.js';
+import * as store from './store.js';
+import { state, on, saveSettings, emit } from './store.js';
+import * as db from './db.js';
+import * as dict from './dict.js';
+import { TIER_NAMES, relayEndpoints } from './nai.js';
+import { saveLargeFile, pickFiles, openUrl, appVersion, isNative } from './native.js';
+import { Zip, ZipPassThrough, Unzip, UnzipInflate, UnzipPassThrough, strToU8, strFromU8 } from '../lib/fflate.js';
+import { makeThumb } from './nai.js';
+
+const RELAY_PRESETS = [
+  { name: 'TaleAPI', address: 'https://api.taleapi.asia/v1/ai/generate-image', note: '文生图、图生图、局部重绘；只能用免费档（≤1MP、28 步），没有 Vibe 编码和放大' },
+  { name: 'hamubox', address: 'https://api.hamubox.com/v1/novelai', note: '文生图、图生图等都能用' },
+  { name: '小忆API开放平台', address: 'https://api.chr1.com', note: '文生图、图生图等都能用' },
+];
+
+export function settingsView() {
+  const el = h('div.view.settings');
+  const body = h('div.settings-body');
+  el.append(h('header.topbar', {}, h('div.topbar-title', {}, '设置')), h('div.scroll', {}, body, h('div.bottom-space')));
+
+  function render() {
+    const s = state.settings;
+    const sub = state.subscription;
+    const token = h('input.input.mono', { type: 'password', value: s.token, placeholder: 'pst-…', autocomplete: 'off', spellcheck: false });
+    token.addEventListener('change', () => saveSettings({ token: token.value.trim() }));
+    const relayUrl = h('input.input.mono', { type: 'url', value: s.relayUrl, placeholder: 'https://…', autocomplete: 'off', spellcheck: false });
+    relayUrl.addEventListener('change', () => {
+      try {
+        if (relayUrl.value.trim()) relayEndpoints(relayUrl.value);
+        saveSettings({ relayUrl: relayUrl.value.trim() });
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+    });
+    const relayKey = h('input.input.mono', { type: 'password', value: s.relayKey, placeholder: '中转站 Key', autocomplete: 'off', spellcheck: false });
+    relayKey.addEventListener('change', () => saveSettings({ relayKey: relayKey.value.trim() }));
+    const eye = (input) =>
+      iconBtn('ri-eye-line', (e) => {
+        input.type = input.type === 'password' ? 'text' : 'password';
+        e.currentTarget.querySelector('i').className = input.type === 'password' ? 'ri-eye-line' : 'ri-eye-off-line';
+      }, { title: '显示' });
+
+    body.replaceChildren(
+      h(
+        'section.card',
+        {},
+        h('div.card-title', {}, icon('ri-plug-line'), '连接'),
+        field('方式', segmented([['official', 'NovelAI 官方'], ['relay', '中转站']], s.connection, (v) => saveSettings({ connection: v }).then(render), { small: true })),
+        s.connection === 'official'
+          ? [
+              h('div.field', {}, h('label', {}, '持久令牌（Persistent API Token）'), h('div.input-row', {}, token, eye(token))),
+              h('p.help', {}, '在 novelai.net 网页版 → 用户设置 → 账户 → 获取持久 API 令牌。令牌只存在这台手机上。'),
+              h(
+                'div.conn-status',
+                {},
+                sub
+                  ? h('div', {}, h('b', {}, `${TIER_NAMES[sub.tier] || '未知档位'}`), sub.active ? '' : '（订阅未生效）', ` · Anlas ${sub.anlas}`)
+                  : h('div.muted', {}, '还没有测试连接'),
+                btn('测试连接', async (e) => {
+                  const b = e.currentTarget;
+                  await saveSettings({ token: token.value.trim() });
+                  b.disabled = true;
+                  try {
+                    const r = await store.refreshSubscription();
+                    toast(`连接成功：${TIER_NAMES[r.tier] || ''}，Anlas ${r.anlas}`);
+                    render();
+                  } catch (err) {
+                    toast(err.message, 'error');
+                  } finally {
+                    b.disabled = false;
+                  }
+                }, { cls: 'ghost small', iconName: 'ri-wifi-line' }),
+              ),
+              btn('打开 NovelAI 网站', () => openUrl('https://novelai.net/image'), { cls: 'link small', iconName: 'ri-external-link-line' }),
+            ]
+          : [
+              h('div.field', {}, h('label', {}, '中转站地址'), relayUrl),
+              h(
+                'div.preset-list',
+                {},
+                RELAY_PRESETS.map((p) =>
+                  h('button.preset' + (s.relayUrl === p.address ? '.active' : ''), {
+                    type: 'button',
+                    onclick: () => {
+                      relayUrl.value = p.address;
+                      saveSettings({ relayUrl: p.address }).then(render);
+                    },
+                  }, h('b', {}, p.name), h('small', {}, p.note)),
+                ),
+              ),
+              h('div.field', {}, h('label', {}, 'Key'), h('div.input-row', {}, relayKey, eye(relayKey))),
+              h('p.help', {}, '中转站是第三方服务，额度和可用功能以中转站为准；它能看到你发送的提示词和图片。Vibe 编码、导演工具一般不可用。'),
+            ],
+      ),
+      h(
+        'section.card',
+        {},
+        h('div.card-title', {}, icon('ri-sparkling-2-line'), '生成'),
+        field('花费 Anlas 前确认', toggle(s.confirmCost, (v) => saveSettings({ confirmCost: v }))),
+        field('生成时保持屏幕常亮', toggle(s.keepAwake, (v) => saveSettings({ keepAwake: v })), '切到后台时系统可能暂停排队中的下一张。'),
+      ),
+      h(
+        'section.card',
+        {},
+        h('div.card-title', {}, icon('ri-palette-line'), '外观'),
+        field('主题', segmented([['dark', '深色'], ['light', '浅色'], ['auto', '跟随系统']], s.theme, (v) => saveSettings({ theme: v }), { small: true })),
+        field('提示词默认显示', segmented([['chips', 'Tag'], ['text', '文本']], s.promptMode, (v) => saveSettings({ promptMode: v }), { small: true })),
+        field('显示中文译文', toggle(s.showTranslation, (v) => saveSettings({ showTranslation: v }))),
+      ),
+      dataCard(),
+      h(
+        'section.card',
+        {},
+        h('div.card-title', {}, icon('ri-information-line'), '关于'),
+        h('div.about', {},
+          h('p', {}, `NAI 工作台 ${appVersion()}（安卓版）`),
+          h('p.help', {}, '参考 NovelAI Prompt Studio（作者 LBEILC，GPL-3.0）的功能与接口做法，为手机重新编写；本应用同样按 GPL-3.0 发布。与 NovelAI 官方无关。'),
+          h('p.help', {}, '内置中文 Tag 词典派生自 SuzumiyaAkizuki 的 DanbooruSearchOnline（GPL-3.0）。图标 RemixIcon（Apache-2.0），压缩库 fflate（MIT）。'),
+          h('div.about-links', {},
+            btn('原项目', () => openUrl('https://github.com/LBEILC/NovelAIPromptStudio'), { cls: 'link small', iconName: 'ri-github-line' }),
+            btn('词典来源', () => openUrl('https://github.com/SuzumiyaAkizuki/DanbooruSearchOnline'), { cls: 'link small', iconName: 'ri-book-2-line' }),
+          ),
+        ),
+      ),
+    );
+    updateUsage();
+  }
+
+  const usage = h('div.muted');
+  async function updateUsage() {
+    try {
+      const est = await navigator.storage?.estimate?.();
+      const n = state.images.length;
+      const bytes = state.images.reduce((s, i) => s + (i.size || 0), 0);
+      usage.textContent = `图库 ${n} 张，约 ${(bytes / 1048576).toFixed(1)} MB${est?.quota ? ` · 可用空间约 ${(est.quota / 1073741824).toFixed(1)} GB` : ''}`;
+    } catch {}
+  }
+
+  function dataCard() {
+    const trash = state.images.filter((i) => i.trashed).length;
+    return h(
+      'section.card',
+      {},
+      h('div.card-title', {}, icon('ri-database-2-line'), '数据'),
+      usage,
+      h('p.help', {}, '所有图片、草稿、素材和词典修改都只存在这台手机的应用数据里。卸载应用会一起删除，换机前请先导出备份。'),
+      h(
+        'div.btn-col',
+        {},
+        btn('导出备份（ZIP）', exportBackup, { iconName: 'ri-archive-line', cls: 'ghost' }),
+        btn('从备份恢复', importBackup, { iconName: 'ri-inbox-unarchive-line', cls: 'ghost' }),
+        btn(`清空回收站（${trash} 张）`, async () => {
+          if (!trash) return toast('回收站是空的');
+          if (!(await confirmDialog(`彻底删除回收站里的 ${trash} 张图？不能恢复。`, { danger: true, ok: '清空' }))) return;
+          await store.deleteForever(state.images.filter((i) => i.trashed).map((i) => i.id));
+          toast('已清空');
+          render();
+        }, { iconName: 'ri-delete-bin-2-line', cls: 'ghost' }),
+      ),
+    );
+  }
+
+  on('settings', () => {});
+  on('subscription', render);
+  on('library', updateUsage);
+  render();
+  return { el, onShow: render };
+}
+
+async function manifest() {
+  const { token, relayKey, ...settings } = state.settings;
+  return {
+    app: 'nai-studio-mobile',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    settings,
+    draft: state.draft,
+    images: state.images,
+    collections: state.collections,
+    materials: state.materials,
+    dictionary: dict.userEntries(),
+  };
+}
+
+async function exportBackup() {
+  const ok = await confirmDialog(`导出 ${state.images.length} 张图和全部素材、词典修改。文件会保存到「下载/NAI Studio」。令牌和 Key 不会导出。`, { title: '导出备份', ok: '导出' });
+  if (!ok) return;
+  toast('正在导出…');
+  const m = await manifest();
+  async function* chunks() {
+    const out = [];
+    let failed = null;
+    const zip = new Zip((err, chunk) => {
+      if (err) failed = err;
+      else out.push(chunk);
+    });
+    const add = (name, data) => {
+      const f = new ZipPassThrough(name);
+      zip.add(f);
+      f.push(data, true);
+    };
+    add('manifest.json', strToU8(JSON.stringify(m)));
+    for (const img of state.images) {
+      const bytes = await store.pngBytes(img.id);
+      if (bytes) add(`images/${img.id}.png`, bytes);
+      while (out.length) yield out.shift();
+      if (failed) throw failed;
+    }
+    zip.end();
+    while (out.length) yield out.shift();
+    if (failed) throw failed;
+  }
+  try {
+    const d = new Date();
+    const name = `nai-studio-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${d.getHours()}${d.getMinutes()}.zip`;
+    const r = await saveLargeFile(name, 'application/zip', chunks());
+    toast(r === 'ok' ? `已导出：下载/NAI Studio/${name}` : r === 'permission' ? '请允许存储权限后再试' : r, r === 'ok' ? '' : 'error');
+  } catch (e) {
+    toast('导出失败：' + e.message, 'error');
+  }
+}
+
+async function importBackup() {
+  const [file] = await pickFiles({ accept: '.zip,application/zip,application/octet-stream', multiple: false });
+  if (!file) return;
+  toast('正在读取备份…');
+  const pngs = new Map();
+  let manifestText = null;
+  try {
+    await new Promise(async (resolve, reject) => {
+      const unzip = new Unzip();
+      unzip.register(UnzipInflate);
+      unzip.register(UnzipPassThrough);
+      let pendingFiles = 0;
+      let ended = false;
+      const maybeDone = () => {
+        if (ended && pendingFiles === 0) resolve();
+      };
+      unzip.onfile = (f) => {
+        if (f.name !== 'manifest.json' && !/^images\/[\w-]+\.png$/.test(f.name)) return;
+        pendingFiles++;
+        const parts = [];
+        f.ondata = (err, data, final) => {
+          if (err) return reject(err);
+          parts.push(data);
+          if (final) {
+            const blob = new Blob(parts, { type: 'image/png' });
+            if (f.name === 'manifest.json') blob.text().then((t) => {
+              manifestText = t;
+              pendingFiles--;
+              maybeDone();
+            });
+            else {
+              pngs.set(f.name.slice(7, -4), blob);
+              pendingFiles--;
+              maybeDone();
+            }
+          }
+        };
+        f.start();
+      };
+      const reader = file.stream().getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          unzip.push(value, false);
+        }
+        unzip.push(new Uint8Array(0), true);
+        ended = true;
+        maybeDone();
+      } catch (e) {
+        reject(e);
+      }
+    });
+  } catch (e) {
+    return toast('备份文件无法读取：' + e.message, 'error');
+  }
+  if (!manifestText) return toast('这不是 NAI 工作台的备份文件', 'error');
+  const m = JSON.parse(manifestText);
+  const existing = new Set(state.images.map((i) => i.id));
+  const toAdd = (m.images || []).filter((r) => !existing.has(r.id) && pngs.has(r.id));
+  const ok = await confirmDialog(`备份里有 ${m.images?.length || 0} 张图，其中 ${toAdd.length} 张是新的；还有 ${m.materials?.length || 0} 个素材、${m.dictionary?.length || 0} 条词典修改。合并到当前数据？`, { title: '从备份恢复', ok: '合并' });
+  if (!ok) return;
+  let n = 0;
+  for (const r of toAdd) {
+    const png = pngs.get(r.id);
+    const { thumb } = await makeThumb(png);
+    await db.saveImage(r, png, thumb);
+    n++;
+    if (n % 20 === 0) toast(`已恢复 ${n} / ${toAdd.length}`);
+  }
+  for (const c of m.collections || []) if (!state.collections.some((x) => x.id === c.id)) await db.put('collections', c);
+  for (const mat of m.materials || []) if (!state.materials.some((x) => x.id === mat.id)) await db.put('materials', mat);
+  for (const e of m.dictionary || []) await dict.setUser(e.tag, e.cn, e.cat);
+  await store.init();
+  emit('library', {});
+  emit('collections');
+  emit('materials');
+  toast(`恢复完成：新增 ${n} 张图`);
+}

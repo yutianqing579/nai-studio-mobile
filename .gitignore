@@ -1,0 +1,15 @@
+# build output
+build/
+*.apk
+
+# signing keys never go into the repository
+*.keystore
+*.jks
+
+# build tools (download with tools/fetch-tools.sh)
+tools/*
+!tools/fetch-tools.sh
+
+# tests
+test/shots/
+__pycache__/

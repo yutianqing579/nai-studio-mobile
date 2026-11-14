@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="dark light" />
+    <title>NAI 工作台</title>
+    <link rel="stylesheet" href="css/icons.css" />
+    <link rel="stylesheet" href="css/app.css" />
+  </head>
+  <body>
+    <div id="app"><div class="boot">NAI 工作台</div></div>
+    <script>
+      window.__sharedQueue = [];
+      window.__onSharedImage = function (d) { window.__sharedQueue.push(d); };
+      if (typeof structuredClone !== 'function') {
+        window.structuredClone = function (v) { return v === undefined ? v : JSON.parse(JSON.stringify(v)); };
+      }
+    </script>
+    <script type="module" src="js/main.js"></script>
+  </body>
+</html>
