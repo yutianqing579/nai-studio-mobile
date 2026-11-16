@@ -8,6 +8,7 @@ import { TIER_NAMES, relayEndpoints } from './nai.js';
 import { saveLargeFile, pickFiles, openUrl, appVersion, isNative } from './native.js';
 import { Zip, ZipPassThrough, Unzip, UnzipInflate, UnzipPassThrough, strToU8, strFromU8 } from '../lib/fflate.js';
 import { makeThumb } from './nai.js';
+import { listModels, chat, aiEndpoint } from './assist.js';
 
 const RELAY_PRESETS = [
   { name: 'TaleAPI', address: 'https://api.taleapi.asia/v1/ai/generate-image', note: '文生图、图生图、局部重绘；只能用免费档（≤1MP、28 步），没有 Vibe 编码和放大' },
@@ -94,6 +95,7 @@ export function settingsView() {
               h('p.help', {}, '中转站是第三方服务，额度和可用功能以中转站为准；它能看到你发送的提示词和图片。Vibe 编码、导演工具一般不可用。'),
             ],
       ),
+      aiCard(render, eye),
       h(
         'section.card',
         {},
@@ -126,6 +128,77 @@ export function settingsView() {
       ),
     );
     updateUsage();
+  }
+
+  function aiCard(rerender, eye) {
+    const s = state.settings;
+    const url = h('input.input.mono', { type: 'url', value: s.aiUrl, placeholder: 'https://api.deepseek.com', autocomplete: 'off', spellcheck: false });
+    const key = h('input.input.mono', { type: 'password', value: s.aiKey, placeholder: 'sk-…', autocomplete: 'off', spellcheck: false });
+    const model = h('input.input.mono', { type: 'text', value: s.aiModel, placeholder: '点右边获取，或手动填写', autocomplete: 'off', spellcheck: false, autocapitalize: 'off' });
+    const save = async () => {
+      if (url.value.trim()) aiEndpoint(url.value); // throws on a bad address
+      await saveSettings({ aiUrl: url.value.trim(), aiKey: key.value.trim(), aiModel: model.value.trim() });
+    };
+    const guarded = (fn) => async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try {
+        await save();
+        await fn();
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        b.disabled = false;
+      }
+    };
+    for (const el of [url, key, model]) el.addEventListener('change', () => save().catch((e) => toast(e.message, 'error')));
+    return h(
+      'section.card',
+      {},
+      h('div.card-title', {}, icon('ri-robot-2-line'), 'AI 助手（可选）'),
+      h('p.help', {}, '接一个大模型后，「中文写提示词」可以听懂口语和复杂描述，并用内置词典核对每个 tag。不填也能用离线拆词。'),
+      h('div.field', {}, h('label', {}, '接口地址（OpenAI 兼容格式）'), url),
+      h(
+        'div.preset-list',
+        {},
+        h('button.preset' + (s.aiUrl === 'https://api.deepseek.com' ? '.active' : ''), {
+          type: 'button',
+          onclick: () => {
+            url.value = 'https://api.deepseek.com';
+            save().then(rerender);
+          },
+        }, h('b', {}, 'DeepSeek'), h('small', {}, '填入地址 https://api.deepseek.com，Key 在 platform.deepseek.com 申请')),
+      ),
+      h('div.field', {}, h('label', {}, 'Key'), h('div.input-row', {}, key, eye(key))),
+      h(
+        'div.field',
+        {},
+        h('label', {}, '模型'),
+        h(
+          'div.input-row',
+          {},
+          model,
+          btn('获取', guarded(async () => {
+            const list = await listModels();
+            const v = await choose('选择模型', list.map((id) => ({ value: id, label: id })), model.value);
+            if (v) {
+              model.value = v;
+              await save();
+            }
+          }), { cls: 'ghost small' }),
+        ),
+      ),
+      h(
+        'div.conn-status',
+        {},
+        h('div.muted', {}, '填好三项后可以测试'),
+        btn('测试', guarded(async () => {
+          const reply = await chat([{ role: 'user', content: '只回复两个字母：OK' }], { timeout: 30000 });
+          toast(`AI 助手可用（回复：${reply.trim().slice(0, 20)}）`);
+        }), { cls: 'ghost small', iconName: 'ri-wifi-line' }),
+      ),
+      h('p.help', {}, '这是第三方服务：你写的描述会发给它，费用由它收取，有些模型会拒绝成人向内容。Key 只存在这台手机上，不会进备份。'),
+    );
   }
 
   const usage = h('div.muted');
@@ -170,7 +243,7 @@ export function settingsView() {
 }
 
 async function manifest() {
-  const { token, relayKey, ...settings } = state.settings;
+  const { token, relayKey, aiKey, ...settings } = state.settings;
   return {
     app: 'nai-studio-mobile',
     version: 1,

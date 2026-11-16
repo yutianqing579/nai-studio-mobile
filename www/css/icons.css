@@ -67,9 +67,11 @@
 .ri-pen-nib-line:before{content:"\efde"}
 .ri-plug-line:before{content:"\f019"}
 .ri-price-tag-3-line:before{content:"\f023"}
+.ri-question-line:before{content:"\f045"}
 .ri-quill-pen-fill:before{content:"\f049"}
 .ri-quill-pen-line:before{content:"\f04a"}
 .ri-refresh-line:before{content:"\f064"}
+.ri-robot-2-line:before{content:"\f3d8"}
 .ri-ruler-line:before{content:"\f0a3"}
 .ri-save-3-line:before{content:"\f0b1"}
 .ri-scissors-cut-line:before{content:"\f0c1"}
@@ -84,6 +86,7 @@
 .ri-sparkling-2-line:before{content:"\f36b"}
 .ri-subtract-line:before{content:"\f1af"}
 .ri-text:before{content:"\f201"}
+.ri-translate:before{content:"\f227"}
 .ri-translate-2:before{content:"\f226"}
 .ri-upload-2-line:before{content:"\f24a"}
 .ri-user-add-line:before{content:"\f25e"}

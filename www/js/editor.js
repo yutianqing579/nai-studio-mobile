@@ -29,7 +29,7 @@ export function autocomplete(input, onPick, { limit = 8 } = {}) {
           },
           h('span.ac-tag', {}, r.tag.replace(/_/g, ' ')),
           h('span.ac-cn', {}, r.cn),
-          r.user ? h('span.ac-cat', {}, '我的') : h('span.ac-cat', {}, dict.CATEGORIES[r.cat]?.[1] || ''),
+          h('span.ac-cat', {}, r.user ? '我的' : r.phrase ? '常用' : dict.CATEGORIES[r.cat]?.[1] || ''),
         ),
       ),
     );

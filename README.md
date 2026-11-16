@@ -12,15 +12,16 @@
 
 ## 截图
 
-| 工作台 | 图库 | 图片详情 | 局部重绘 | 中文词典 |
-| --- | --- | --- | --- | --- |
-| <img src="docs/screenshots/workbench.png" width="160"> | <img src="docs/screenshots/library.png" width="160"> | <img src="docs/screenshots/detail.png" width="160"> | <img src="docs/screenshots/inpaint.png" width="160"> | <img src="docs/screenshots/dictionary.png" width="160"> |
+| 工作台 | 中文写提示词 | 图库 | 图片详情 | 局部重绘 | 中文词典 |
+| --- | --- | --- | --- | --- | --- |
+| <img src="docs/screenshots/workbench.png" width="140"> | <img src="docs/screenshots/assistant.png" width="140"> | <img src="docs/screenshots/library.png" width="140"> | <img src="docs/screenshots/detail.png" width="140"> | <img src="docs/screenshots/inpaint.png" width="140"> | <img src="docs/screenshots/dictionary.png" width="140"> |
 
 截图中的图片来自测试用的模拟接口。
 
 ## 功能
 
 - **工作台**：V5 / V4.5 / V4 全部 6 个模型（含 V5 Full Medium）；Tag 卡片编辑（中文译文、权重、排序），也可切换成纯文本；输入中文或英文联想 Tag。
+- **中文写提示词**：用中文描述画面，一键转成 tag。离线可用（内置常用说法表 + 词典拆词）；接入任意 OpenAI 兼容的大模型后，能听懂口语和复杂描述，并用词典核对每个 tag、修正模型编造的 tag，多人画面自动分到各自的角色框。
 - **多角色**：每个角色单独的正面/负面提示词，5×5 网格定位或交给 AI 定位。
 - **参数**：尺寸预设与自定义、质量词、负面预设、步数、CFG、Rescale、采样器、噪声计划、Seed 固定。
 - **参考图**：底图（图生图）、Vibe（自动编码并缓存）、精确参考。
@@ -33,7 +34,7 @@
 - **素材**：常用片段、角色素材、随机池。
 - **其他**：保存到相册、分享、ZIP 备份与恢复、深浅色主题、NovelAI 官方或中转站连接。
 
-所有图片和数据只存在手机上；卸载应用会一起删除，换机或卸载前请先在「设置」里导出备份。
+所有图片和数据只存在手机上（AI 助手是可选的第三方服务，启用后你写的描述会发给你自己配置的服务商）；卸载应用会一起删除，换机或卸载前请先在「设置」里导出备份。
 
 ## 安装与使用
 
@@ -71,5 +72,6 @@ KEYSTORE=my.keystore KS_ALIAS=xxx KS_PASS=xxx ./build.sh   # 用自己的密钥�
 
 ## 更新记录
 
+- **1.2.0**：新增「中文写提示词」（离线拆词 + 可选的 AI 助手）；中文搜索优先常用说法；V4.5 / V4 提示词含中文时生成前提醒。
 - **1.1.0**：新增局部重绘；读图支持透明通道里的隐藏信息；TaleAPI 中转站的重绘适配。
 - **1.0.0**：首个版本。

@@ -107,7 +107,7 @@ export function promptTags(raw) {
   for (const chip of parseChips(raw)) {
     if (chip.kind !== 'tag') continue;
     for (const part of chip.text.split(/[,，]/)) {
-      const t = normTag(part.replace(/^[{[(]+|[}\])]+$/g, '').replace(/^-?\d*\.?\d+::|::$/g, ''));
+      const t = normTag(part.replace(/^[{[]+|[}\]]+$/g, '').replace(/^-?\d*\.?\d+::|::$/g, ''));
       if (t) out.push(t);
     }
   }

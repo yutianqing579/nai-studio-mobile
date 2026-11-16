@@ -47,7 +47,7 @@ export function dictView() {
           { type: 'button', onclick: () => entryMenu(r) },
           h('div.dict-main', {}, h('span.dict-tag', {}, r.tag.replace(/_/g, ' ')), r.user ? h('span.badge', {}, '我的') : null),
           h('div.dict-cn', {}, r.cn || '—'),
-          h('span.dict-cat', {}, dict.CATEGORIES[r.cat]?.[1] || ''),
+          h('span.dict-cat', {}, r.phrase ? '常用说法' : dict.CATEGORIES[r.cat]?.[1] || ''),
         ),
       ),
     );
@@ -60,8 +60,8 @@ export function dictView() {
       { value: 'negative', label: '加入负面提示词', icon: 'ri-forbid-line' },
       ...state.draft.characters.map((c, i) => ({ value: 'char:' + i, label: `加入${c.name || '角色 ' + (i + 1)}`, icon: 'ri-user-line' })),
       { value: 'copy', label: '复制', icon: 'ri-file-copy-line' },
-      { value: 'edit', label: '修改译文', icon: 'ri-translate-2' },
     ];
+    if (!r.phrase) options.push({ value: 'edit', label: '修改译文', icon: 'ri-translate-2' });
     if (r.user) options.push({ value: 'remove', label: '删除我的译文', icon: 'ri-delete-bin-line' });
     const v = await choose(`${tag}　${r.cn}`, options);
     const append = (text) => [String(text || '').trim().replace(/[,，]\s*$/, ''), tag].filter(Boolean).join(', ');

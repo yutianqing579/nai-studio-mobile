@@ -11,6 +11,7 @@ import { readPngDeep, metaToDraft } from './png.js';
 import { TIER_NAMES } from './nai.js';
 import { openDetail, pickFromLibrary } from './library.js';
 import { openInpaint } from './inpaint.js';
+import { openAssistant } from './assist.js';
 
 let editors = [];
 
@@ -219,6 +220,7 @@ export function workbenchView({ goto }) {
       set: (v) => setDraft({ prompt: v }, { silent: true }),
       allowRandom: true,
       placeholder: '输入英文 Tag，或用中文搜索',
+      extraTools: () => h('button.pos-btn.assist-btn', { type: 'button', onclick: () => openAssistant() }, icon('ri-translate'), '中文写'),
     });
     const neg = promptEditor({
       title: '负面提示词',
@@ -652,6 +654,19 @@ export function workbenchView({ goto }) {
     }
     const d = state.draft;
     if (!d.prompt.trim() && !d.characters.some((c) => c.prompt.trim())) return toast('提示词是空的');
+    if (!d.model.startsWith('nai-diffusion-5-')) {
+      // V4.5 and V4 cannot read Chinese; warn before Anlas is spent
+      const texts = [d.prompt, ...d.characters.filter((c) => c.enabled !== false).map((c) => c.prompt)].map((t) => t.replace(/__[^_\n]+?__/g, ''));
+      const chinese = texts.join('，').match(/[\u3400-\u9fff][\u3400-\u9fff，、的]*/g);
+      if (chinese) {
+        const v = await choose(`提示词里有中文，${MODELS[d.model].name} 看不懂`, [
+          { value: 'convert', label: '转成 tag（推荐）', hint: chinese.join(' ').slice(0, 60), icon: 'ri-translate' },
+          { value: 'go', label: '仍然生成', hint: '中文部分会被忽略或画错', icon: 'ri-sparkling-2-fill' },
+        ]);
+        if (v === 'convert') return openAssistant(chinese.join('，'));
+        if (v !== 'go') return;
+      }
+    }
     try {
       const built = await import('./nai.js').then((n) => n.buildRequest(d, store.helpers, { dryRun: true, seed: 1 }));
       if (built.request.parameters.v4_prompt.caption.base_caption.includes('__')) {
