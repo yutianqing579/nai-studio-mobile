@@ -261,6 +261,7 @@ def run(page):
 with sync_playwright() as p:
     browser = p.chromium.launch(executable_path=os.environ.get('CHROME_PATH'), args=['--no-sandbox'])
     ctx = browser.new_context(viewport={'width': 390, 'height': 844}, device_scale_factor=2, is_mobile=True, has_touch=True, locale='zh-CN')
+    ctx.add_init_script(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dom_guard.js'), encoding='utf8').read())
     page = ctx.new_page()
     page.on('console', lambda m: errors.append(f'{m.type}: {m.text}') if m.type in ('error', 'warning') else None)
     page.on('pageerror', lambda e: errors.append(f'pageerror: {e}'))
@@ -282,6 +283,8 @@ window.NativeBridge = {
       run(page)
     except Exception as ex:
       print('FAIL', ex.__class__.__name__, str(ex)[:300]); page.screenshot(path=f'{OUT}/fail.png')
+    problems = page.evaluate('window.__domProblems || []')
+    print('DOM PROBLEMS', problems[:8] if problems else 'none')
     browser.close()
 
 print('REQUESTS', len(requests))

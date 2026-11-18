@@ -168,7 +168,7 @@ export function libraryView() {
     selBar.replaceChildren(
       h('span.sel-count', {}, `已选 ${ids.length}`),
       h('div.spacer'),
-      trash
+      ...(trash
         ? [
             btn('恢复', async () => {
               await store.updateImages(ids, { trashed: false });
@@ -194,7 +194,7 @@ export function libraryView() {
               toast(`已移入回收站：${ids.length} 张`);
               setSelecting(false);
             }, { title: '删除' }),
-          ],
+          ]),
     );
   }
 

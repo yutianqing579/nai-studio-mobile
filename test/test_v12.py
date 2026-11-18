@@ -288,6 +288,7 @@ errors = []
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH'), args=['--no-sandbox'])
     ctx = browser.new_context(viewport={'width': 390, 'height': 844}, device_scale_factor=2, is_mobile=True, has_touch=True, locale='zh-CN')
+    ctx.add_init_script(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dom_guard.js'), encoding='utf8').read())
     page = ctx.new_page()
     page.on('console', lambda m: errors.append(f'{m.type}: {m.text}') if m.type == 'error' and 'status of 401' not in m.text else None)
     page.on('pageerror', lambda e: errors.append(f'pageerror: {e}'))
@@ -300,6 +301,9 @@ with sync_playwright() as pw:
         print('CRASH', ex.__class__.__name__, str(ex)[:600])
         page.screenshot(path=f'{OUT}/fail.png')
         results.append(('crash', False))
+    problems = page.evaluate('window.__domProblems') if not page.is_closed() else []
+    if problems:
+        print('DOM PROBLEMS', problems[:8]); errors.extend(problems)
     browser.close()
 srv.shutdown()
 print('ERRORS', errors)
