@@ -252,7 +252,7 @@ def run(page):
 
     # light theme
     page.click('.nav-item[data-tab=settings]')
-    page.click('.seg >> text=浅色')
+    page.click('.theme-card[data-theme-id="light"]')
     page.click('.nav-item[data-tab=workbench]')
     page.wait_for_timeout(400)
     page.screenshot(path=f'{OUT}/16-light.png')

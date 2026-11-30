@@ -16,6 +16,12 @@ export const DEFAULT_SETTINGS = {
   confirmCost: true,
   keepAwake: true,
   theme: 'dark',
+  accent: '',
+  customBg: '',
+  bgImage: false,
+  bgDim: 0.55,
+  bgBlur: 0,
+  librarySort: 'new',
   promptMode: 'chips',
   showTranslation: true,
   autoSave: true,
@@ -47,12 +53,14 @@ export const state = {
   queue: [],
   running: false,
   stageId: null,
+  promptModes: {},
 };
 
 export async function init() {
   state.settings = { ...DEFAULT_SETTINGS, ...(await db.kvGet('settings', {})) };
   state.draft = normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...(await db.kvGet('draft', {})) });
   state.subscription = await db.kvGet('subscription', null);
+  state.promptModes = (await db.kvGet('promptModes', {})) || {};
   state.images = (await db.all('images')).sort((a, b) => b.createdAt - a.createdAt);
   state.collections = (await db.all('collections')).sort((a, b) => a.createdAt - b.createdAt);
   state.materials = (await db.all('materials')).sort((a, b) => a.createdAt - b.createdAt);
@@ -60,6 +68,11 @@ export async function init() {
 }
 
 export async function saveSettings(patch) {
+  // a new default display mode applies to every prompt box again
+  if ('promptMode' in patch && patch.promptMode !== state.settings.promptMode) {
+    state.promptModes = {};
+    db.kvSet('promptModes', {});
+  }
   Object.assign(state.settings, patch);
   await db.kvSet('settings', state.settings);
   emit('settings', state.settings);
@@ -409,3 +422,18 @@ export async function runOperation(label, fn, parent, extra = {}) {
 }
 
 export { MODELS, bytesToBase64 };
+
+// ---------- per-box text / tag display ----------
+/** Display mode of one prompt box ('chips' or 'text'); falls back to the default in settings. */
+export function promptModeOf(key) {
+  return (key && state.promptModes[key]) || state.settings.promptMode;
+}
+export function setPromptMode(key, mode) {
+  if (!key) return;
+  if (mode === state.settings.promptMode) delete state.promptModes[key];
+  else state.promptModes[key] = mode;
+  // keep the stored map small: drop boxes of characters that no longer exist
+  const live = new Set((state.draft.characters || []).flatMap((c, i) => [`char:${c.id || i}`, `charneg:${c.id || i}`]));
+  for (const k of Object.keys(state.promptModes)) if (/^char(neg)?:/.test(k) && !live.has(k)) delete state.promptModes[k];
+  db.kvSet('promptModes', state.promptModes);
+}

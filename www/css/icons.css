@@ -16,12 +16,16 @@
 .ri-bookmark-3-line:before{content:"\eae3"}
 .ri-bookmark-line:before{content:"\eae5"}
 .ri-brush-line:before{content:"\eb01"}
+.ri-check-double-line:before{content:"\eb79"}
 .ri-check-line:before{content:"\eb7b"}
 .ri-checkbox-blank-circle-line:before{content:"\eb7d"}
+.ri-checkbox-blank-line:before{content:"\eb7f"}
 .ri-checkbox-circle-fill:before{content:"\eb80"}
+.ri-checkbox-fill:before{content:"\eb82"}
 .ri-checkbox-multiple-line:before{content:"\eb89"}
 .ri-clipboard-line:before{content:"\eb91"}
 .ri-close-line:before{content:"\eb99"}
+.ri-contrast-2-line:before{content:"\ebd4"}
 .ri-contrast-drop-2-line:before{content:"\ebd6"}
 .ri-copper-coin-line:before{content:"\ebdc"}
 .ri-cpu-line:before{content:"\ebf0"}
@@ -32,9 +36,11 @@
 .ri-dice-5-line:before{content:"\f3fc"}
 .ri-dice-line:before{content:"\f400"}
 .ri-download-2-line:before{content:"\ec54"}
+.ri-drag-move-2-line:before{content:"\ec60"}
 .ri-edit-box-line:before{content:"\ec82"}
 .ri-edit-line:before{content:"\ec86"}
 .ri-emotion-line:before{content:"\ec90"}
+.ri-equalizer-line:before{content:"\ec9d"}
 .ri-eraser-line:before{content:"\ec9f"}
 .ri-error-warning-line:before{content:"\eca1"}
 .ri-exchange-line:before{content:"\ecad"}
@@ -57,6 +63,8 @@
 .ri-heart-3-line:before{content:"\ee0b"}
 .ri-image-2-line:before{content:"\ee45"}
 .ri-image-add-line:before{content:"\ee47"}
+.ri-image-edit-line:before{content:"\ee49"}
+.ri-inbox-archive-line:before{content:"\ee4d"}
 .ri-inbox-unarchive-line:before{content:"\ee51"}
 .ri-information-line:before{content:"\ee59"}
 .ri-lock-line:before{content:"\eece"}
@@ -82,6 +90,8 @@
 .ri-settings-4-line:before{content:"\f0e8"}
 .ri-share-forward-line:before{content:"\f0fd"}
 .ri-sketching:before{content:"\f35f"}
+.ri-sort-asc:before{content:"\f15f"}
+.ri-sort-desc:before{content:"\f160"}
 .ri-sparkling-2-fill:before{content:"\f36a"}
 .ri-sparkling-2-line:before{content:"\f36b"}
 .ri-subtract-line:before{content:"\f1af"}

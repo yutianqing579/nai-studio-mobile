@@ -335,3 +335,17 @@ export function resolveRandom(text, pools) {
   });
   return { text: out, picks };
 }
+
+/** Appends the pieces of `addition` that `existing` does not have yet (compared tag by tag). */
+export function mergePrompt(existing, addition) {
+  const key = (c) => normTag(c.text) + '|' + (c.kind === 'tag' ? Math.round(c.weight * 100) : c.kind);
+  const have = new Set(parseChips(existing).map(key));
+  const fresh = [];
+  for (const c of parseChips(addition)) {
+    const k = key(c);
+    if (have.has(k)) continue;
+    have.add(k);
+    fresh.push(c.raw);
+  }
+  return [String(existing || '').trim().replace(/[,，]\s*$/, ''), ...fresh].filter(Boolean).join(', ');
+}

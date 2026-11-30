@@ -252,7 +252,7 @@ def run(page):
     open('/tmp/plain.png', 'wb').write(plain.getvalue())
     page.click('.nav-item[data-tab=workbench]')
     with page.expect_file_chooser() as fc:
-        page.click('.workbench .topbar .icon-btn')
+        page.click('.workbench .topbar .icon-btn[title="读图"]')
     fc.value.set_files('/tmp/stealth.png')
     page.wait_for_selector('.choice >> text=载入并存进图库')
     page.screenshot(path=f'{OUT}/5-stealth-read.png')
@@ -263,7 +263,7 @@ def run(page):
     check('hidden metadata: character, seed, sampler', st['chars'] == ['girl, red eyes'] and st['seed'] == 4242 and st['sampler'] == 'k_euler', str(st))
     check('hidden metadata: library record has prompt', st['meta'] and 'silver hair' in st['rec'])
     with page.expect_file_chooser() as fc:
-        page.click('.workbench .topbar .icon-btn')
+        page.click('.workbench .topbar .icon-btn[title="读图"]')
     fc.value.set_files('/tmp/plain.png')
     page.wait_for_timeout(800)
     check('image without metadata is reported', '没有 NovelAI 生成信息' in page.locator('#toast').inner_text(), page.locator('#toast').inner_text())

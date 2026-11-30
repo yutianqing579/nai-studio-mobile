@@ -171,13 +171,20 @@ export function confirmDialog(message, { title = '确认', ok = '确定', cancel
   });
 }
 
-export function promptDialog(title, value = '', { placeholder = '', multiline = false, ok = '确定' } = {}) {
+export function promptDialog(title, value = '', { placeholder = '', multiline = false, ok = '确定', inputmode } = {}) {
   return new Promise((resolve) => {
     let result = null;
     const input = multiline
       ? h('textarea.input', { value, placeholder, rows: 6 })
-      : h('input.input', { value, placeholder, type: 'text' });
-    sheet({
+      : h('input.input', { value, placeholder, type: 'text', inputmode });
+    if (!multiline)
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          s.panel.querySelector('.sheet-actions .btn.primary')?.click();
+        }
+      });
+    const s = sheet({
       title,
       content: input,
       actions: [
@@ -222,15 +229,154 @@ export function toggle(checked, onChange) {
   return el;
 }
 
-export function slider({ label, min, max, step, value, onChange, format = (v) => v, help }) {
-  const out = h('span.slider-value', {}, format(value));
-  const input = h('input.range', { type: 'range', min, max, step, value });
-  input.addEventListener('input', () => {
-    out.textContent = format(Number(input.value));
-    onChange(Number(input.value), false);
+/**
+ * A slider that ignores the touches of scrolling: it only moves when the finger drags
+ * sideways, a vertical swipe scrolls the page, and a tap changes nothing.
+ * Dragging is relative (the value moves with the finger, it does not jump to where you touched).
+ * Returns the element; el.setValue(v) changes it from outside.
+ */
+export function rangeControl({ min, max, step, value, format = (v) => v, onInput, onCommit, buttons = true }) {
+  const decimals = (String(step).split('.')[1] || '').length;
+  const snap = (v) => {
+    const n = Math.round((Number(v) - min) / step) * step + min;
+    return Math.min(max, Math.max(min, Number(n.toFixed(decimals))));
+  };
+  let cur = snap(value);
+  const fill = h('div.sl-fill');
+  const thumb = h('div.sl-thumb');
+  const inner = h('div.sl-inner', {}, h('div.sl-rail', {}, fill), thumb);
+  const track = h('div.sl-track', { role: 'slider', tabindex: 0, 'aria-valuemin': min, 'aria-valuemax': max }, inner);
+  const paint = () => {
+    const p = max > min ? ((cur - min) / (max - min)) * 100 : 0;
+    fill.style.width = p + '%';
+    thumb.style.left = p + '%';
+    track.setAttribute('aria-valuenow', String(cur));
+    track.setAttribute('aria-valuetext', String(format(cur)));
+  };
+  const set = (v, commit = false) => {
+    const n = snap(v);
+    const changed = n !== cur;
+    cur = n;
+    paint();
+    if (changed) onInput?.(cur);
+    if (commit) onCommit?.(cur);
+  };
+
+  // ---- dragging ----
+  let drag = null;
+  const SLOP = 8;
+  track.addEventListener('pointerdown', (e) => {
+    if (e.button > 0) return;
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, v: cur, active: false };
   });
-  input.addEventListener('change', () => onChange(Number(input.value), true));
-  return h('div.field', {}, h('div.field-row', {}, h('label', {}, label), out), input, help ? h('div.help', {}, help) : null);
+  track.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (!drag.active) {
+      if (Math.abs(dy) > SLOP && Math.abs(dy) >= Math.abs(dx)) {
+        drag = null; // a vertical swipe: leave it to scrolling
+        return;
+      }
+      if (Math.abs(dx) < SLOP) return;
+      drag.active = true;
+      drag.x = e.clientX;
+      drag.v = cur;
+      drag.w = inner.getBoundingClientRect().width || 1;
+      // touch is already captured by the browser; capturing again would fire lostpointercapture
+      if (e.pointerType === 'mouse') track.setPointerCapture?.(e.pointerId);
+      track.classList.add('dragging');
+      return;
+    }
+    e.preventDefault();
+    set(drag.v + ((e.clientX - drag.x) / drag.w) * (max - min));
+  });
+  const end = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const was = drag.active;
+    drag = null;
+    track.classList.remove('dragging');
+    if (was) onCommit?.(cur);
+  };
+  track.addEventListener('pointerup', end);
+  track.addEventListener('pointercancel', end);
+  track.addEventListener('keydown', (e) => {
+    const k = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+    if (!k) return;
+    e.preventDefault();
+    set(cur + k * step, true);
+  });
+
+  // ---- − / + : a click is one step; holding repeats. Both ignore touches that turn into a scroll. ----
+  const stepButton = (dir) => {
+    const b = h('button.icon-btn.sl-step', { type: 'button', 'aria-label': dir < 0 ? '减小' : '增大' }, icon(dir < 0 ? 'ri-subtract-line' : 'ri-add-line'));
+    let hold;
+    let repeat;
+    let repeated = false;
+    const stop = (commit) => {
+      clearTimeout(hold);
+      clearInterval(repeat);
+      if (repeated && commit) onCommit?.(cur);
+      if (!commit) repeated = false;
+    };
+    b.addEventListener('pointerdown', () => {
+      repeated = false;
+      hold = setTimeout(() => {
+        repeated = true;
+        set(cur + dir * step);
+        repeat = setInterval(() => set(cur + dir * step), 80);
+      }, 450);
+    });
+    b.addEventListener('pointerup', () => stop(true));
+    b.addEventListener('pointercancel', () => stop(false));
+    b.addEventListener('pointerleave', () => stop(true));
+    b.addEventListener('click', () => {
+      if (repeated) {
+        repeated = false;
+        return;
+      }
+      set(cur + dir * step, true);
+    });
+    return b;
+  };
+
+  const el = buttons ? h('div.sl-row', {}, stepButton(-1), track, stepButton(1)) : h('div.sl-row', {}, track);
+  el.setValue = (v) => set(v, false);
+  el.getValue = () => cur;
+  el.snap = snap;
+  paint();
+  return el;
+}
+
+export function slider({ label, min, max, step, value, onChange, format = (v) => v, help }) {
+  const out = h('button.slider-value', { type: 'button', title: '点一下输入数值' });
+  const ctl = rangeControl({
+    min,
+    max,
+    step,
+    value,
+    format,
+    onInput: (v) => {
+      out.textContent = format(v);
+      onChange(v, false);
+    },
+    onCommit: (v) => {
+      out.textContent = format(v);
+      onChange(v, true);
+    },
+  });
+  out.textContent = format(ctl.getValue());
+  out.addEventListener('click', async () => {
+    const raw = await promptDialog(`${label}（${min}–${max}）`, String(ctl.getValue()), { inputmode: 'decimal' });
+    if (raw === null || raw.trim() === '') return;
+    const n = Number(raw.replace('，', '.').trim());
+    if (!Number.isFinite(n)) return toast('请输入数字');
+    const v = ctl.snap(n);
+    ctl.setValue(v);
+    out.textContent = format(v);
+    onChange(v, true);
+  });
+  return h('div.field', {}, h('div.field-row', {}, h('label', {}, label), out), ctl, help ? h('div.help', {}, help) : null);
 }
 
 export function field(label, control, help) {
@@ -249,4 +395,67 @@ export function timeText(ts) {
   const d = new Date(ts);
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * Masonry that fills rows left to right: each new tile goes into the shortest column,
+ * so the order reads like a row-by-row grid and loading more never moves existing tiles.
+ */
+export function masonry(container, { minColumn = 165, maxColumns = 5 } = {}) {
+  const items = [];
+  let cols = [];
+  let heights = [];
+  let count = 0;
+  const columnCount = () => {
+    const w = container.clientWidth || container.parentElement?.clientWidth || 360;
+    return Math.max(2, Math.min(maxColumns, Math.floor(w / minColumn)));
+  };
+  function build(n) {
+    cols = Array.from({ length: n }, () => h('div.masonry-col'));
+    heights = new Array(n).fill(0);
+    container.replaceChildren(...cols);
+  }
+  function place(item) {
+    let best = 0;
+    for (let i = 1; i < heights.length; i++) if (heights[i] < heights[best] - 1e-6) best = i;
+    cols[best].append(item.el);
+    heights[best] += item.ratio + 0.04; // the gap between tiles counts a little
+  }
+  const api = {
+    add(el, ratio) {
+      if (!cols.length) build(columnCount());
+      const item = { el, ratio: Number.isFinite(ratio) && ratio > 0 ? Math.min(ratio, 4) : 1 };
+      items.push(item);
+      place(item);
+      count = items.length;
+    },
+    clear() {
+      items.length = 0;
+      count = 0;
+      build(columnCount());
+    },
+    /** Replaces the columns with a single element (an empty-state message). */
+    message(el) {
+      items.length = 0;
+      count = 0;
+      cols = [];
+      heights = [];
+      container.replaceChildren(el);
+    },
+    relayout() {
+      const n = columnCount();
+      if (!items.length || n === cols.length) return;
+      build(n);
+      for (const it of items) place(it);
+    },
+    get count() {
+      return count;
+    },
+  };
+  let t;
+  window.addEventListener('resize', () => {
+    clearTimeout(t);
+    t = setTimeout(() => api.relayout(), 150);
+  });
+  return api;
 }

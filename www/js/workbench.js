@@ -12,6 +12,7 @@ import { TIER_NAMES } from './nai.js';
 import { openDetail, pickFromLibrary } from './library.js';
 import { openInpaint } from './inpaint.js';
 import { openAssistant } from './assist.js';
+import { savePackDialog } from './packs.js';
 
 let editors = [];
 
@@ -40,6 +41,7 @@ export function workbenchView({ goto }) {
         icon('ri-arrow-down-s-line'),
       ),
       h('div.spacer'),
+      iconBtn('ri-inbox-archive-line', () => savePackDialog(state.draft), { title: '打包存为组合' }),
       iconBtn('ri-image-add-line', readImage, { title: '读图' }),
       h(
         'button.anlas-pill',
@@ -216,6 +218,7 @@ export function workbenchView({ goto }) {
 
     const base = promptEditor({
       title: '提示词',
+      modeKey: 'base',
       get: () => state.draft.prompt,
       set: (v) => setDraft({ prompt: v }, { silent: true }),
       allowRandom: true,
@@ -224,6 +227,7 @@ export function workbenchView({ goto }) {
     });
     const neg = promptEditor({
       title: '负面提示词',
+      modeKey: 'negative',
       badge: d.uc !== 'None' || medium ? `+ ${UC_LABEL[medium ? 'Heavy' : d.uc]}预设` : null,
       get: () => state.draft.negative,
       set: (v) => setDraft({ negative: v }, { silent: true }),
@@ -256,6 +260,7 @@ export function workbenchView({ goto }) {
     d.characters.forEach((c, i) => {
       const ed = promptEditor({
         title: c.name || `角色 ${i + 1}`,
+        modeKey: `char:${c.id || i}`,
         get: () => state.draft.characters[i]?.prompt || '',
         set: (v) => {
           state.draft.characters[i].prompt = v;
@@ -272,6 +277,7 @@ export function workbenchView({ goto }) {
       });
       const negEd = promptEditor({
         title: '负面',
+        modeKey: `charneg:${c.id || i}`,
         get: () => state.draft.characters[i]?.negative || '',
         set: (v) => {
           state.draft.characters[i].negative = v;

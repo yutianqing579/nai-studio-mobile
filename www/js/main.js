@@ -7,7 +7,8 @@ import { libraryView } from './library.js';
 import { dictView } from './dictview.js';
 import { materialsView } from './materials.js';
 import { settingsView } from './settings.js';
-import { setBarColor, base64ToBytes } from './native.js';
+import { base64ToBytes } from './native.js';
+import { applyTheme } from './theme.js';
 
 const TABS = [
   ['workbench', '工作台', 'ri-quill-pen-line', 'ri-quill-pen-fill'],
@@ -20,12 +21,6 @@ const TABS = [
 let current = 'workbench';
 const views = {};
 
-function applyTheme() {
-  const t = state.settings.theme;
-  const dark = t === 'dark' || (t === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  setBarColor(dark ? '#121214' : '#f5f4f0');
-}
 
 function goto(name) {
   if (!views[name]) return;
@@ -48,8 +43,8 @@ async function boot() {
     return;
   }
   applyTheme();
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
-  on('settings', applyTheme);
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme());
+  on('settings', () => applyTheme());
   dict.load().then(() => emit('settings', state.settings)).catch(() => toast('词典加载失败', 'error'));
 
   const app = document.getElementById('app');

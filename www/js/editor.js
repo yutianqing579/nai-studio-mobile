@@ -1,8 +1,8 @@
 // Prompt editor: tags as chips with Chinese translations, or plain text.
-import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose } from './ui.js';
+import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl } from './ui.js';
 import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken } from './prompt.js';
 import * as dict from './dict.js';
-import { state, saveSettings, on, pools } from './store.js';
+import { state, on, pools, promptModeOf, setPromptMode } from './store.js';
 import { copyText, readClipboard } from './native.js';
 
 function translateChip(chip) {
@@ -78,7 +78,8 @@ export function autocomplete(input, onPick, { limit = 8 } = {}) {
 }
 
 /**
- * opts: { title, get, set, polarity: 'prompt'|'negative', allowRandom, compact, extraTools }
+ * opts: { title, get, set, allowRandom, extraTools, placeholder, badge,
+ *         modeKey: which box this is ('base', 'negative', 'char:<id>', …); each box keeps its own text / tag display }
  */
 export function promptEditor(opts) {
   const root = h('div.prompt-editor');
@@ -92,15 +93,25 @@ export function promptEditor(opts) {
     renderBody();
   };
 
+  const currentMode = () => localMode || promptModeOf(opts.modeKey);
+  function toggleMode() {
+    const next = currentMode() === 'chips' ? 'text' : 'chips';
+    if (opts.modeKey) setPromptMode(opts.modeKey, next);
+    else localMode = next;
+    chips = parseChips(opts.get());
+    renderBody();
+  }
+  let localMode = null;
+
   function renderHead() {
-    const mode = state.settings.promptMode;
+    const mode = currentMode();
     head.replaceChildren(
       h('div.pe-title', {}, opts.title, opts.badge ? h('span.pe-badge', {}, opts.badge) : null),
       h(
         'div.pe-tools',
         {},
         opts.extraTools ? opts.extraTools() : null,
-        iconBtn(mode === 'chips' ? 'ri-text' : 'ri-price-tag-3-line', () => saveSettings({ promptMode: mode === 'chips' ? 'text' : 'chips' }), {
+        iconBtn(mode === 'chips' ? 'ri-text' : 'ri-price-tag-3-line', toggleMode, {
           title: mode === 'chips' ? '切换为文本' : '切换为 Tag',
         }),
         iconBtn('ri-more-2-fill', () => moreMenu(), { title: '更多' }),
@@ -175,13 +186,21 @@ export function promptEditor(opts) {
     let weight = chip.weight;
     const input = h('textarea.input', { value: text, rows: chip.kind === 'text' ? 4 : 2 });
     const wOut = h('span.weight-value', {}, fmtWeight(weight));
-    const range = h('input.range', { type: 'range', min: -1, max: 3, step: 0.05, value: weight });
+    const range = rangeControl({
+      min: -1,
+      max: 3,
+      step: 0.05,
+      value: weight,
+      onInput: (v) => {
+        weight = v;
+        wOut.textContent = fmtWeight(weight);
+      },
+    });
     const setW = (w) => {
-      weight = Math.round(w * 100) / 100;
-      range.value = weight;
+      range.setValue(w);
+      weight = range.getValue();
       wOut.textContent = fmtWeight(weight);
     };
-    range.addEventListener('input', () => setW(Number(range.value)));
     const tr = h('div.chip-tr', {}, translateChip(chip) || '没有找到译文');
     input.addEventListener('input', () => (tr.textContent = translateChip(makeChip(input.value)) || '没有找到译文'));
     const content = h(
@@ -194,7 +213,7 @@ export function promptEditor(opts) {
             'div.weight-box',
             {},
             h('div.field-row', {}, h('label', {}, '权重'), wOut),
-            h('div.weight-row', {}, iconBtn('ri-subtract-line', () => setW(weight - 0.05)), range, iconBtn('ri-add-line', () => setW(weight + 0.05))),
+            range,
             h('div.quick-weights', {}, [0.6, 0.8, 0.9, 1, 1.1, 1.2, 1.3, 1.5].map((w) => h('button.mini', { type: 'button', onclick: () => setW(w) }, String(w)))),
           )
         : null,
@@ -288,7 +307,7 @@ export function promptEditor(opts) {
 
   function renderBody() {
     renderHead();
-    if (state.settings.promptMode === 'text') {
+    if (currentMode() === 'text') {
       const ta = h('textarea.input.pe-text', { value: opts.get(), rows: 4, placeholder: opts.placeholder || '' });
       const grow = () => {
         ta.style.height = 'auto';
@@ -378,7 +397,17 @@ export function promptEditor(opts) {
     renderBody();
   }
 
-  const offs = [on('settings', () => renderBody())];
+  // re-render only when something this box shows has changed
+  let seen = `${state.settings.promptMode}|${state.settings.showTranslation}`;
+  const offs = [
+    on('settings', () => {
+      const now = `${state.settings.promptMode}|${state.settings.showTranslation}`;
+      if (now === seen) return;
+      seen = now;
+      localMode = null;
+      renderBody();
+    }),
+  ];
   root.append(head, body);
   renderBody();
   root.refresh = refresh;

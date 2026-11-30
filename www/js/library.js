@@ -1,7 +1,7 @@
 // Image library: grid, search, filters, collections, details and actions.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider } from './ui.js';
 import * as store from './store.js';
-import { state, on, emit } from './store.js';
+import { state, on, emit, saveSettings } from './store.js';
 import { MODELS, DIRECTOR_TOOLS, EMOTIONS } from './models.js';
 import * as dict from './dict.js';
 import { saveImage, share, copyText, pickFiles } from './native.js';
@@ -9,6 +9,7 @@ import { readPng } from './png.js';
 import * as nai from './nai.js';
 import { normTag } from './prompt.js';
 import { openInpaint } from './inpaint.js';
+import { savePackDialog } from './packs.js';
 
 const PAGE = 60;
 
@@ -41,6 +42,7 @@ function matches(img, filter) {
 export function libraryView() {
   const el = h('div.view.library');
   const filter = { query: '', view: 'all', model: '', source: '' };
+  const sortOrder = () => (state.settings.librarySort === 'old' ? 'old' : 'new');
   let shown = PAGE;
   let selecting = false;
   const selected = new Set();
@@ -49,6 +51,7 @@ export function libraryView() {
   const header = h('header.topbar.lib-top');
   const chipsRow = h('div.filter-row');
   const grid = h('div.grid');
+  const wall = masonry(grid);
   const status = h('div.lib-status');
   const more = h('div.load-more');
   const selBar = h('div.sel-bar');
@@ -101,6 +104,7 @@ export function libraryView() {
     const v = await choose('筛选', [
       { value: 'model', label: '模型', hint: filter.model ? MODELS[filter.model]?.name : '全部', icon: 'ri-cpu-line' },
       { value: 'source', label: '来源', hint: { '': '全部', generated: '本机生成', import: '导入' }[filter.source], icon: 'ri-git-branch-line' },
+      { value: 'sort', label: '排序', hint: sortOrder() === 'old' ? '最早的在前' : '最新的在前', icon: 'ri-sort-desc' },
       { value: 'reset', label: '清除筛选', icon: 'ri-refresh-line' },
     ]);
     if (v === 'model') {
@@ -109,6 +113,13 @@ export function libraryView() {
     } else if (v === 'source') {
       const s = await choose('来源', [{ value: '', label: '全部' }, { value: 'generated', label: '本机生成' }, { value: 'import', label: '导入' }], filter.source);
       if (s !== undefined) filter.source = s;
+    } else if (v === 'sort') {
+      const o = await choose('排序', [
+        { value: 'new', label: '最新的在前', hint: '新图排在左上角，往右、往下越来越早', icon: 'ri-sort-desc' },
+        { value: 'old', label: '最早的在前', hint: '最早的图排在左上角', icon: 'ri-sort-asc' },
+      ], sortOrder());
+      if (!o) return;
+      await saveSettings({ librarySort: o });
     } else if (v === 'reset') {
       filter.model = '';
       filter.source = '';
@@ -229,7 +240,8 @@ export function libraryView() {
 
   let list = [];
   function renderGrid(append = false) {
-    list = state.images.filter((i) => matches(i, filter));
+    list = state.images.filter((i) => matches(i, filter)).sort((a, b) => b.createdAt - a.createdAt);
+    if (sortOrder() === 'old') list.reverse();
     const total = state.images.filter((i) => !i.trashed).length;
     status.textContent =
       filter.view === 'trash'
@@ -240,15 +252,19 @@ export function libraryView() {
             ? `${list.length} 张`
             : '';
     if (!list.length && !filter.query && filter.view === 'all') {
-      grid.replaceChildren(
+      wall.message(
         h('div.empty', {}, icon('ri-gallery-line'), h('div', {}, '图库还是空的'), h('div.help', {}, '生成的图会自动存到这里，也可以导入 NovelAI 的 PNG 原图读出提示词。'), btn('导入图片', importImages, { iconName: 'ri-upload-2-line', cls: 'ghost' })),
       );
       more.dataset.more = '0';
       return;
     }
-    const start = append ? grid.children.length : 0;
-    if (!append) grid.replaceChildren();
-    for (const img of list.slice(start, shown)) grid.append(card(img));
+    const start = append ? wall.count : 0;
+    if (!append) wall.clear();
+    list.slice(start, shown).forEach((img, k) => {
+      const el = card(img);
+      el.dataset.order = String(start + k);
+      wall.add(el, (img.height || 1) / (img.width || 1));
+    });
     more.dataset.more = shown < list.length ? '1' : '0';
   }
 
@@ -602,12 +618,7 @@ export async function openDetail(id, ids = null) {
           }, cn),
         ),
       );
-      const defryInput = h('input.range', { type: 'range', min: 0, max: 5, step: 1, value: 0 });
-      const defryOut = h('span.slider-value', {}, '0（最强）');
-      defryInput.addEventListener('input', () => {
-        defry = Number(defryInput.value);
-        defryOut.textContent = defry === 0 ? '0（最强）' : String(defry);
-      });
+      const defrySlider = slider({ label: '变化弱化 (defry)', min: 0, max: 5, step: 1, value: 0, format: (v) => (v === 0 ? '0（最强）' : String(v)), onChange: (v) => (defry = v) });
       sheet({
         title: tool.name,
         content: h(
@@ -615,7 +626,7 @@ export async function openDetail(id, ids = null) {
           {},
           tool.id === 'emotion' ? h('div.field', {}, h('label', {}, '表情'), emo) : null,
           h('div.field', {}, prompt),
-          h('div.field', {}, h('div.field-row', {}, h('label', {}, '变化弱化 (defry)'), defryOut), defryInput),
+          defrySlider,
         ),
         actions: [
           { label: '取消', cls: 'ghost' },
@@ -631,6 +642,7 @@ export async function openDetail(id, ids = null) {
       { value: 'rename', label: '改名', icon: 'ri-edit-line' },
       { value: 'collection', label: '加入收藏集', icon: 'ri-folder-add-line' },
       { value: 'seed', label: '用这张的 Seed', icon: 'ri-seedling-line', disabled: rec.seed == null },
+      { value: 'pack', label: '把提示词存为组合', icon: 'ri-inbox-archive-line', disabled: !rec.hasMeta && !rec.draft },
       rec.trashed
         ? { value: 'forever', label: '彻底删除', icon: 'ri-delete-bin-2-line' }
         : { value: 'trash', label: '移入回收站', icon: 'ri-delete-bin-line' },
@@ -639,6 +651,11 @@ export async function openDetail(id, ids = null) {
       const name = await promptDialog('名称', rec.name || '');
       if (name !== null) await store.updateImages([rec.id], { name: name.trim() });
     } else if (v === 'collection') addToCollection([rec.id]);
+    else if (v === 'pack') {
+      const d = await store.imageToDraft(rec);
+      if (!d) return toast('这张图没有生成信息');
+      savePackDialog(d, { title: '把这张图的提示词存为组合' });
+    }
     else if (v === 'seed') {
       store.setDraft({ seed: rec.seed, seedLocked: true });
       toast(`已固定 Seed ${rec.seed}`);
@@ -723,8 +740,9 @@ export function openViewer(src) {
 export function pickFromLibrary(title = '从图库选') {
   return new Promise((resolve) => {
     let picked = null;
-    const items = state.images.filter((i) => !i.trashed).slice(0, 300);
+    const items = state.images.filter((i) => !i.trashed).sort((a, b) => b.createdAt - a.createdAt).slice(0, 300);
     const grid = h('div.grid.pick-grid');
+    const wallPick = masonry(grid, { minColumn: 110 });
     const s = sheet({
       title,
       full: true,
@@ -734,7 +752,7 @@ export function pickFromLibrary(title = '从图库选') {
     for (const img of items) {
       const im = h('img', { alt: '', loading: 'lazy' });
       store.thumbUrl(img.id).then((u) => (im.src = u));
-      grid.append(
+      wallPick.add(
         h('button.tile', {
           type: 'button',
           style: { aspectRatio: `${img.width} / ${img.height}` },
@@ -743,6 +761,7 @@ export function pickFromLibrary(title = '从图库选') {
             s.close();
           },
         }, im),
+        (img.height || 1) / (img.width || 1),
       );
     }
   });

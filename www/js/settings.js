@@ -1,5 +1,6 @@
 // Settings: account / relay, generation, appearance, data backup, about.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, segmented, toggle, field } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, segmented, toggle, field, slider, rangeControl } from './ui.js';
+import { THEMES, ACCENTS, DEFAULT_CUSTOM_BG, palette, applyTheme, normalizeHex, hexToHsl, hslToHex, isDark, setBackgroundImage, clearBackgroundImage, backgroundThumbUrl } from './theme.js';
 import * as store from './store.js';
 import { state, on, saveSettings, emit } from './store.js';
 import * as db from './db.js';
@@ -107,8 +108,8 @@ export function settingsView() {
         'section.card',
         {},
         h('div.card-title', {}, icon('ri-palette-line'), '外观'),
-        field('主题', segmented([['dark', '深色'], ['light', '浅色'], ['auto', '跟随系统']], s.theme, (v) => saveSettings({ theme: v }), { small: true })),
-        field('提示词默认显示', segmented([['chips', 'Tag'], ['text', '文本']], s.promptMode, (v) => saveSettings({ promptMode: v }), { small: true })),
+        themeSection(render),
+        field('提示词默认显示', segmented([['chips', 'Tag'], ['text', '文本']], s.promptMode, (v) => saveSettings({ promptMode: v }), { small: true }), '每个提示词框右上角可以单独切换；改这里会让所有框恢复成默认。'),
         field('显示中文译文', toggle(s.showTranslation, (v) => saveSettings({ showTranslation: v }))),
       ),
       dataCard(),
@@ -199,6 +200,164 @@ export function settingsView() {
       ),
       h('p.help', {}, '这是第三方服务：你写的描述会发给它，费用由它收取，有些模型会拒绝成人向内容。Key 只存在这台手机上，不会进备份。'),
     );
+  }
+
+  function themeSection(rerender) {
+    const s = state.settings;
+    const current = palette(s);
+    const set = async (patch) => {
+      await saveSettings(patch);
+      rerender();
+    };
+    const card = (t) => {
+      let swatch;
+      if (t.id === 'auto')
+        swatch = h('div.theme-swatch', { style: { background: 'linear-gradient(135deg, #121214 50%, #f5f4f0 50%)' } }, icon('ri-contrast-2-line'));
+      else if (t.id === 'custom') {
+        const bg = normalizeHex(s.customBg) || DEFAULT_CUSTOM_BG;
+        swatch = h('div.theme-swatch', { style: { background: bg, color: isDark(bg) ? '#ececf1' : '#1d1c1a' } }, icon('ri-palette-line'));
+      } else
+        swatch = h(
+          'div.theme-swatch',
+          { style: { background: t.bg } },
+          h('span.bar', { style: { background: t.dark ? '#ececf1' : '#1d1c1a' } }),
+          h('span.dot', { style: { background: t.accent } }),
+        );
+      return h(
+        'button.theme-card' + (s.theme === t.id ? '.active' : ''),
+        {
+          type: 'button',
+          'data-theme-id': t.id,
+          onclick: () => (t.id === 'custom' ? colorEditor('bg') : set({ theme: t.id })),
+        },
+        swatch,
+        h('span', {}, t.name),
+      );
+    };
+    const accentRow = h(
+      'div.accent-row',
+      {},
+      h('button.accent-dot.follow' + (!normalizeHex(s.accent) ? '.active' : ''), { type: 'button', onclick: () => set({ accent: '' }) }, '跟随主题'),
+      ...ACCENTS.map((c) =>
+        h('button.accent-dot' + (normalizeHex(s.accent) === c ? '.active' : ''), { type: 'button', 'data-accent': c, style: { background: c }, 'aria-label': c, onclick: () => set({ accent: c }) }),
+      ),
+      h(
+        'button.accent-dot' + (normalizeHex(s.accent) && !ACCENTS.includes(normalizeHex(s.accent)) ? '.active' : ''),
+        { type: 'button', title: '自定义强调色', onclick: () => colorEditor('accent'), style: normalizeHex(s.accent) && !ACCENTS.includes(normalizeHex(s.accent)) ? { background: s.accent } : {} },
+        icon('ri-add-line'),
+      ),
+    );
+    const bgBox = h('div.bg-box');
+    (async () => {
+      const url = s.bgImage ? await backgroundThumbUrl() : '';
+      const pick = async () => {
+        const [f] = await pickFiles({ accept: 'image/*' });
+        if (!f) return;
+        try {
+          toast('正在设置背景…');
+          await setBackgroundImage(f);
+          await set({ bgImage: true, bgDim: s.bgDim ?? 0.55, bgBlur: s.bgBlur ?? 0 });
+          toast('背景已设置');
+        } catch (e) {
+          toast('这张图片读不出来：' + e.message, 'error');
+        }
+      };
+      bgBox.replaceChildren(
+        url
+          ? h(
+              'div',
+              {},
+              h(
+                'div.bg-preview',
+                {},
+                h('img', { src: url, alt: '' }),
+                h('div.btn-row', {}, btn('换一张', pick, { cls: 'ghost small', iconName: 'ri-image-edit-line' }), btn('移除', async () => {
+                  await clearBackgroundImage();
+                  await set({ bgImage: false });
+                }, { cls: 'ghost small', iconName: 'ri-close-line' })),
+              ),
+              slider({ label: '遮罩浓度', min: 0, max: 0.9, step: 0.05, value: s.bgDim ?? 0.55, format: (v) => `${Math.round(v * 100)}%`, onChange: (v, end) => (end ? saveSettings({ bgDim: v }) : applyTheme({ bgDim: v })), help: '越高越接近主题底色，文字越清楚' }),
+              slider({ label: '模糊', min: 0, max: 20, step: 1, value: s.bgBlur ?? 0, format: (v) => `${v}px`, onChange: (v, end) => (end ? saveSettings({ bgBlur: v }) : applyTheme({ bgBlur: v })) }),
+            )
+          : btn('从手机选一张图片', pick, { cls: 'ghost', iconName: 'ri-image-add-line' }),
+      );
+    })();
+    return h(
+      'div',
+      {},
+      h('div.field', {}, h('label', {}, '主题'), h('div.theme-grid', {}, THEMES.map(card))),
+      h('div.field', {}, h('label', {}, '强调色'), accentRow),
+      h('div.field', {}, h('label', {}, '背景图片'), bgBox, h('p.help', {}, '背景图片只保存在这台手机上，不会进备份。')),
+    );
+
+    /** Hue / saturation / lightness editor for the background or the accent colour, previewed live. */
+    function colorEditor(which) {
+      const start = which === 'bg' ? normalizeHex(s.customBg) || (s.theme === 'custom' ? DEFAULT_CUSTOM_BG : current.bg) : normalizeHex(s.accent) || current.accent;
+      let [hue, sat, light] = hexToHsl(start);
+      let hex = start;
+      let saved = false;
+      const previewBox = h('div.color-preview');
+      const hexInput = h('input.input.mono', { type: 'text', value: hex, maxlength: 7, autocapitalize: 'off', spellcheck: false });
+      const sliders = {};
+      const paint = (from) => {
+        if (from !== 'hex') {
+          hex = hslToHex(hue, sat, light);
+          hexInput.value = hex;
+        }
+        const bg = which === 'bg' ? hex : current.bg;
+        const acc = which === 'accent' ? hex : current.accent;
+        const dark = isDark(bg);
+        previewBox.style.background = bg;
+        previewBox.style.color = dark ? '#ececf1' : '#1d1c1a';
+        previewBox.replaceChildren(h('span', {}, '文字'), h('span', { style: { background: acc, color: '#fff' } }, '按钮'));
+        applyTheme(which === 'bg' ? { theme: 'custom', customBg: hex } : { accent: hex });
+      };
+      const mk = (key, label, max, get, setV) => {
+        sliders[key] = rangeControl({ min: 0, max, step: 1, value: get(), buttons: true, onInput: (v) => {
+          setV(v);
+          paint();
+        } });
+        return h('div.field', {}, h('div.field-row', {}, h('label', {}, label)), sliders[key]);
+      };
+      hexInput.addEventListener('input', () => {
+        const n = normalizeHex(hexInput.value);
+        if (!n || hexInput.value.replace('#', '').length !== 6) return;
+        hex = n;
+        [hue, sat, light] = hexToHsl(n);
+        sliders.h.setValue(hue);
+        sliders.s.setValue(sat);
+        sliders.l.setValue(light);
+        paint('hex');
+      });
+      sheet({
+        title: which === 'bg' ? '自定义背景颜色' : '自定义强调色',
+        content: h(
+          'div',
+          {},
+          previewBox,
+          mk('h', '色相', 360, () => hue, (v) => (hue = v)),
+          mk('s', '饱和度', 100, () => sat, (v) => (sat = v)),
+          mk('l', '亮度', 100, () => light, (v) => (light = v)),
+          field('HEX', hexInput),
+          which === 'bg' ? h('p.help', {}, '亮度低于一定程度时自动用深色模式的文字和卡片，否则用浅色。') : null,
+        ),
+        actions: [
+          { label: '取消', cls: 'ghost' },
+          {
+            label: '使用',
+            cls: 'primary',
+            onClick: async () => {
+              saved = true;
+              await set(which === 'bg' ? { theme: 'custom', customBg: hex } : { accent: hex });
+            },
+          },
+        ],
+        onClose: () => {
+          if (!saved) applyTheme();
+        },
+      });
+      paint();
+    }
   }
 
   const usage = h('div.muted');
