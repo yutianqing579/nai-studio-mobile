@@ -5,6 +5,7 @@ import * as store from './store.js';
 import { state, setDraft, replaceDraft, on, emit } from './store.js';
 import {
   MODELS, MODEL_ORDER, SAMPLERS, NOISE_SCHEDULES, QUALITY_LABEL, UC_LABEL, SIZE_PRESETS, GRID_COLS, normalizeDraft, fitSize,
+  PRECISE_KINDS, keepsOutfit,
 } from './models.js';
 import { pickFiles } from './native.js';
 import { readPngDeep, metaToDraft } from './png.js';
@@ -73,10 +74,16 @@ export function workbenchView({ goto }) {
     const options = [];
     for (const id of MODEL_ORDER) {
       const caps = MODELS[id];
+      const can = caps.vibe ? '支持底图、Vibe、精确参考' : caps.precise ? '支持底图、精确参考' : '不支持参考图';
       if (caps.effort) {
-        options.push({ value: id + '|High', label: caps.name, hint: 'Effort High · 最新模型' });
-        options.push({ value: id + '|Medium', label: caps.name + ' · Medium', hint: '固定 14 步，更省 Anlas，只用负面预设' });
-      } else options.push({ value: id + '|', label: caps.name, hint: caps.references ? '支持 Vibe 和精确参考' : caps.img2img ? '支持底图' : '' });
+        options.push({ value: id + '|High', label: caps.name, hint: `Effort High · ${can}` });
+        options.push({
+          value: id + '|Medium',
+          label: caps.name + ' · Medium',
+          hint: d.precise.length ? '有精确参考时不能用 Medium' : '固定 14 步，更省 Anlas，只用负面预设，不能用精确参考',
+          disabled: d.precise.length > 0,
+        });
+      } else options.push({ value: id + '|', label: caps.name, hint: can });
     }
     const cur = d.model + '|' + (MODELS[d.model].effort ? d.effort || 'High' : '');
     const v = await choose('选择模型', options, cur);
@@ -84,7 +91,11 @@ export function workbenchView({ goto }) {
     const [model, effort] = v.split('|');
     const caps = MODELS[model];
     const lost = [];
-    if (!caps.references && (d.vibes.length || d.precise.length)) lost.push('Vibe / 精确参考');
+    if (!caps.vibe && d.vibes.length) lost.push('Vibe');
+    if (!caps.precise && d.precise.length) lost.push('精确参考');
+    if (caps.precise && !caps.precise.outfit && d.precise.some((r) => r.type === 'costume')) lost.push('服装参考');
+    if (caps.precise && d.precise.some((r) => (r.strength ?? 1) > caps.precise.strengthMax))
+      toast(`${caps.name} 的精确参考强度最高 ${caps.precise.strengthMax}，超过的会调低`);
     if (!caps.img2img && d.base) lost.push('底图');
     if (d.characters.length > caps.maxCharacters) lost.push(`超出 ${caps.maxCharacters} 个的角色`);
     if (lost.length && !(await confirmDialog(`${caps.name} 不支持${lost.join('、')}，切换后会移除它们。`, { ok: '切换' }))) return;
@@ -414,20 +425,27 @@ export function workbenchView({ goto }) {
       'div.ref-adders',
       {},
       btn('底图', () => addReference('base'), { iconName: 'ri-image-2-line', cls: 'ghost small', disabled: !caps.img2img }),
-      btn('Vibe', () => addReference('vibe'), { iconName: 'ri-contrast-drop-2-line', cls: 'ghost small', disabled: !caps.references || d.precise.length > 0 || d.vibes.length >= 16 }),
-      btn('精确参考', () => addReference('precise'), { iconName: 'ri-user-star-line', cls: 'ghost small', disabled: !caps.references || d.vibes.length > 0 || d.precise.length >= 16 }),
+      btn('Vibe', () => addReference('vibe'), { iconName: 'ri-contrast-drop-2-line', cls: 'ghost small', disabled: !caps.vibe || d.precise.length > 0 || d.vibes.length >= 16 }),
+      btn('精确参考', () => addReference('precise'), { iconName: 'ri-user-star-line', cls: 'ghost small', disabled: !caps.precise || d.vibes.length > 0 || d.precise.length >= 16 }),
     );
     card.append(
       h('div.card-head', {}, h('div.card-title', {}, '参考图'), h('div.spacer')),
       rows,
       adders,
-      !caps.references && !caps.img2img
+      !caps.precise && !caps.img2img
         ? h('div.help', {}, `${caps.name} 不支持参考图。`)
-        : !caps.references
-          ? h('div.help', {}, 'Vibe 和精确参考只在 V4.5 上可用。')
-          : h('div.help', {}, 'Vibe 和精确参考不能同时用。新的 Vibe 首次生成前要编码，每张图每个设置 2 Anlas。'),
+        : !caps.vibe
+          ? h('div.help', {}, 'Vibe 目前只在 V4.5 上可用。精确参考每个每张图 5 Anlas（Opus 也收），有精确参考时只能用 High。')
+          : h('div.help', {}, 'Vibe 和精确参考不能同时用。新的 Vibe 首次生成前要编码，每张图每个设置 2 Anlas；精确参考每个每张图 5 Anlas。'),
     );
     return card;
+  }
+
+  function preciseDesc(ref) {
+    const pc = MODELS[state.draft.model].precise;
+    const kind = Object.fromEntries(PRECISE_KINDS)[ref.type] || '角色和画风';
+    const outfit = pc?.outfit && (ref.type === 'character' || ref.type === 'character&style') ? (keepsOutfit(ref) ? ' · 保持原服装' : ' · 不限服装') : '';
+    return `${kind}${outfit} · 强度 ${ref.strength ?? 1}${pc?.fidelity ? ` · 保真 ${ref.fidelity ?? 1}` : ''}`;
   }
 
   function refRow(kind, ref, onEdit, onRemove) {
@@ -438,7 +456,7 @@ export function workbenchView({ goto }) {
         ? `强度 ${ref.strength} · 噪声 ${ref.noise}`
         : kind === 'Vibe'
           ? `强度 ${ref.strength} · 信息提取 ${ref.info}`
-          : `${{ character: '角色', style: '画风', 'character&style': '角色和画风' }[ref.type] || ''} · 强度 ${ref.strength} · 保真 ${ref.fidelity}`;
+          : preciseDesc(ref);
     return h(
       'div.ref-row',
       {},
@@ -481,6 +499,10 @@ export function workbenchView({ goto }) {
       setDraft({});
     } else {
       d.precise.push({ key: ref.key, type: 'character&style', strength: 1, fidelity: 1 });
+      if (MODELS[d.model].effort && d.effort === 'Medium') {
+        d.effort = 'High';
+        toast('精确参考需要 High，已从 Medium 切到 High');
+      }
       setDraft({});
     }
   }
@@ -516,15 +538,40 @@ export function workbenchView({ goto }) {
   }
   function editPrecise(i) {
     const p = { ...state.draft.precise[i] };
+    const pc = MODELS[state.draft.model].precise;
+    const kinds = PRECISE_KINDS.filter(([k]) => pc.outfit || k !== 'costume');
+    const outfitBox = h('div');
+    const renderOutfit = () => {
+      const show = pc.outfit && (p.type === 'character' || p.type === 'character&style');
+      outfitBox.replaceChildren(
+        ...(show
+          ? [field('保持原服装', toggle(keepsOutfit(p), (v) => (p.keepOutfit = v)), '开：沿用参考图里的服装；关：只参考人物，服装按提示词。')]
+          : []),
+      );
+    };
+    renderOutfit();
     sheet({
       title: '精确参考设置',
       content: h(
         'div',
         {},
-        field('参考内容', segmented([['character', '角色'], ['style', '画风'], ['character&style', '两者']], p.type, (v) => (p.type = v), { small: true })),
-        slider({ label: '强度', min: 0, max: 1, step: 0.01, value: p.strength, onChange: (x) => (p.strength = x) }),
-        slider({ label: '保真', min: 0, max: 1, step: 0.01, value: p.fidelity, onChange: (x) => (p.fidelity = x) }),
-        h('div.help', {}, '每个精确参考每张图额外 5 Anlas。'),
+        h('div.field', {}, h('label', {}, '参考内容'), segmented(kinds, p.type, (v) => {
+          p.type = v;
+          p.keepOutfit = undefined;
+          renderOutfit();
+        }, { small: true })),
+        outfitBox,
+        slider({
+          label: '强度',
+          min: 0,
+          max: pc.strengthMax,
+          step: pc.strengthMax > 1 ? 0.05 : 0.01,
+          value: Math.min(pc.strengthMax, p.strength ?? 1),
+          onChange: (x) => (p.strength = x),
+          help: pc.strengthMax > 1 ? 'V5 的范围是 0–5，1 在中间；官方说强度调得较高时效果通常更好。' : null,
+        }),
+        pc.fidelity ? slider({ label: '保真', min: 0, max: 1, step: 0.01, value: p.fidelity ?? 1, onChange: (x) => (p.fidelity = x), help: '越高越贴近参考图，越难用提示词改动' }) : null,
+        h('div.help', {}, `每个精确参考每张图额外 5 Anlas。${pc.outfit ? '「服装」只参考衣服；多个角色参考会混成一个角色。' : ''}`),
       ),
       actions: [{ label: '完成', cls: 'primary', onClick: () => {
         state.draft.precise[i] = p;
@@ -641,7 +688,7 @@ export function workbenchView({ goto }) {
       const e = await store.estimateDraft(state.draft, count);
       estimateEl.replaceChildren(
         h('span', {}, e.free ? '免费' : `${e.anlas} Anlas`),
-        h('small', {}, !state.subscription ? '连接后显示是否免费' : e.free ? 'Opus 免费范围内' : `每张 ${e.perImage}`),
+        h('small', {}, !state.subscription ? '连接后显示是否免费' : e.free ? 'Opus 免费范围内' : e.baseFree && e.precise ? `Opus 免基础价，精确参考每张 ${e.precise}` : `每张 ${e.perImage}`),
       );
     } catch (err) {
       estimateEl.replaceChildren(h('span.warn-text', {}, '无法估价'), h('small', {}, err.message.slice(0, 30)));

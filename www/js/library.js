@@ -10,6 +10,7 @@ import * as nai from './nai.js';
 import { normTag } from './prompt.js';
 import { openInpaint } from './inpaint.js';
 import { savePackDialog } from './packs.js';
+import { asPngBlob, isCompressed } from './storage.js';
 
 const PAGE = 60;
 
@@ -369,6 +370,8 @@ async function addToCollection(ids) {
   toast('已加入收藏集');
 }
 
+const fmtSize = (n) => (!n ? '—' : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
 export function fileName(img) {
   const base = (img?.name || `nai-${img?.seed ?? ''}`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || 'nai';
   return `${base}-${img?.id?.slice(-6) || Date.now()}.png`;
@@ -453,6 +456,7 @@ export async function openDetail(id, ids = null) {
       rec.sampler ? ['采样器', rec.sampler] : null,
       ['时间', timeText(rec.createdAt)],
       ['来源', { generate: '本机生成', import: '导入' }[rec.source] || rec.source],
+      ['存储', isCompressed(rec) ? `已压缩 ${fmtSize(rec.size)}（原 ${fmtSize(rec.originalSize)}）` : `原图 ${fmtSize(rec.size)}`],
     ].filter(Boolean);
     body.replaceChildren(
       h(
@@ -546,8 +550,8 @@ export async function openDetail(id, ids = null) {
     const v = await choose('修图与参考', [
       { value: 'inpaint', label: '局部重绘', icon: 'ri-brush-line', hint: '涂出要重画的地方，其余保持不变' },
       { value: 'base', label: '用作底图（图生图）', icon: 'ri-image-2-line', disabled: !caps.img2img, hint: caps.img2img ? '' : '当前模型不支持' },
-      { value: 'vibe', label: '用作 Vibe 参考', icon: 'ri-contrast-drop-2-line', disabled: !caps.references, hint: caps.references ? '' : '只在 V4.5 上可用' },
-      { value: 'precise', label: '用作精确参考', icon: 'ri-user-star-line', disabled: !caps.references, hint: caps.references ? '' : '只在 V4.5 上可用' },
+      { value: 'vibe', label: '用作 Vibe 参考', icon: 'ri-contrast-drop-2-line', disabled: !caps.vibe, hint: caps.vibe ? '' : '只在 V4.5 上可用' },
+      { value: 'precise', label: '用作精确参考', icon: 'ri-user-star-line', disabled: !caps.precise, hint: caps.precise ? '' : '只在 V4.5 和 V5 上可用' },
       { value: 'upscale', label: '放大', icon: 'ri-zoom-in-line', hint: '用 NovelAI 放大，结果另存一张' },
       ...DIRECTOR_TOOLS.map((t) => ({ value: 'dir:' + t.id, label: t.name, icon: t.icon, hint: t.expensive ? '导演工具 · 较贵' : '导演工具' })),
     ]);
@@ -569,7 +573,7 @@ export async function openDetail(id, ids = null) {
     if (state.settings.connection === 'relay' && v !== 'upscale') return toast('中转站不支持导演工具', 'error');
     if (v === 'upscale') {
       if (!(await confirmDialog('用 NovelAI 放大这张图？费用以 NovelAI 实际扣除为准（Opus 小图通常免费）。', { ok: '放大' }))) return;
-      runOp('放大', () => nai.upscale(state.settings, blob).then((x) => [x]));
+      runOp('放大', async () => [await nai.upscale(state.settings, await asPngBlob(blob))]);
       return;
     }
     const tool = DIRECTOR_TOOLS.find((t) => 'dir:' + t.id === v);

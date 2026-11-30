@@ -121,31 +121,7 @@ export async function readPngDeep(bytes) {
 
 /** Copies the text chunks (generation info) of one PNG into another. */
 export function copyTextChunks(from, to) {
-  if (!isPng(from) || !isPng(to)) return to;
-  const view = new DataView(from.buffer, from.byteOffset, from.byteLength);
-  const chunks = [];
-  let size = 0;
-  for (let p = 8; p + 12 <= from.length; ) {
-    const len = view.getUint32(p);
-    if (p + len + 12 > from.length) break;
-    const type = String.fromCharCode(from[p + 4], from[p + 5], from[p + 6], from[p + 7]);
-    if (type === 'tEXt' || type === 'zTXt' || type === 'iTXt') {
-      chunks.push(from.subarray(p, p + len + 12));
-      size += len + 12;
-    }
-    if (type === 'IEND') break;
-    p += len + 12;
-  }
-  if (!chunks.length) return to;
-  const out = new Uint8Array(to.length + size);
-  out.set(to.subarray(0, to.length - 12));
-  let q = to.length - 12;
-  for (const c of chunks) {
-    out.set(c, q);
-    q += c.length;
-  }
-  out.set(to.subarray(to.length - 12), q);
-  return out;
+  return insertChunks(to, extractTextChunks(from));
 }
 
 /** Maps the model named in PNG metadata to an API model id. */
@@ -249,3 +225,87 @@ export function searchTagsFromText(...texts) {
 }
 
 export { strFromU8 };
+
+// ---------- keeping generation info apart from the pixels ----------
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function chunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+
+/** The text chunks (tEXt / zTXt / iTXt) of a PNG, concatenated as raw chunk bytes. */
+export function extractTextChunks(png) {
+  if (!isPng(png)) return new Uint8Array(0);
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  const parts = [];
+  let size = 0;
+  for (let p = 8; p + 12 <= png.length; ) {
+    const len = view.getUint32(p);
+    if (p + len + 12 > png.length) break;
+    const type = String.fromCharCode(png[p + 4], png[p + 5], png[p + 6], png[p + 7]);
+    if (type === 'tEXt' || type === 'zTXt' || type === 'iTXt') {
+      parts.push(png.subarray(p, p + len + 12));
+      size += len + 12;
+    }
+    if (type === 'IEND') break;
+    p += len + 12;
+  }
+  const out = new Uint8Array(size);
+  let q = 0;
+  for (const c of parts) {
+    out.set(c, q);
+    q += c.length;
+  }
+  return out;
+}
+
+/** tEXt chunks for key/value pairs (UTF-8 values, as NovelAI writes them). */
+export function textChunks(entries) {
+  const enc = new TextEncoder();
+  const parts = Object.entries(entries || {})
+    .filter(([k, v]) => k && typeof v === 'string' && /^[\x20-\x7e]{1,79}$/.test(k))
+    .map(([k, v]) => {
+      const key = enc.encode(k);
+      const val = enc.encode(v);
+      const data = new Uint8Array(key.length + 1 + val.length);
+      data.set(key);
+      data.set(val, key.length + 1);
+      return chunk('tEXt', data);
+    });
+  const out = new Uint8Array(parts.reduce((n, c) => n + c.length, 0));
+  let q = 0;
+  for (const c of parts) {
+    out.set(c, q);
+    q += c.length;
+  }
+  return out;
+}
+
+/** Inserts raw chunk bytes right after IHDR, where NovelAI puts its text chunks (before the image data). */
+export function insertChunks(png, chunks) {
+  if (!isPng(png) || !chunks?.length) return png;
+  const at = 8 + 12 + new DataView(png.buffer, png.byteOffset, png.byteLength).getUint32(8); // end of IHDR
+  const out = new Uint8Array(png.length + chunks.length);
+  out.set(png.subarray(0, at));
+  out.set(chunks, at);
+  out.set(png.subarray(at), at + chunks.length);
+  return out;
+}

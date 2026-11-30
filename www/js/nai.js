@@ -3,7 +3,7 @@
 import { request, bytesToBase64 } from './native.js';
 import { unzipSync } from '../lib/fflate.js';
 import { isPng } from './png.js';
-import { MODELS, MEDIUM_FIXED, HINTS, INPAINT_MODELS, gridCenter, fitSize } from './models.js';
+import { MODELS, MEDIUM_FIXED, HINTS, INPAINT_MODELS, gridCenter, fitSize, preciseWire } from './models.js';
 import { expandAutomatic, resolveRandom } from './prompt.js';
 
 export const OFFICIAL = 'https://image.novelai.net';
@@ -281,8 +281,35 @@ export async function referenceImage(blob) {
   return bytesToBase64(await canvasPng(c));
 }
 
-export async function preciseImage(blob) {
+// Official V5 reference buckets in ascending aspect ratio, mirrored around the square
+// (from NovelAI Prompt Studio's vibeLibrary.js).
+const PORTRAIT_WIDTHS = [
+  256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 320, 320, 320, 320, 320, 320, 320, 320, 320, 384, 384,
+  384, 384, 384, 384, 448, 448, 448, 448, 512, 512, 512, 512, 576, 576, 576, 640, 640, 704, 704, 768, 768, 832, 896, 960,
+];
+const PORTRAIT_BUCKETS = PORTRAIT_WIDTHS.map((w, i) => [w, 4096 - i * 64]);
+export const V5_BUCKETS = [...PORTRAIT_BUCKETS, [1024, 1024], ...[...PORTRAIT_BUCKETS].reverse().map(([w, h]) => [h, w])];
+
+export function v5Bucket(width, height) {
+  const ratio = Math.log(width / height);
+  const dist = ([w, h]) => Math.abs(ratio - Math.log(w / h));
+  return V5_BUCKETS.reduce((best, b) => (dist(b) < dist(best) ? b : best));
+}
+
+export async function preciseImage(blob, model = '') {
   const bmp = await loadBitmap(blob);
+  if (model.startsWith('nai-diffusion-5-')) {
+    // V5: the nearest-ratio bucket, scaled to cover and centre-cropped; transparency is kept
+    const [w, h] = v5Bucket(bmp.width, bmp.height);
+    const c = new OffscreenCanvasOr(w, h);
+    const ctx = c.getContext('2d');
+    const s = Math.max(w / bmp.width, h / bmp.height);
+    const dw = Math.max(w, Math.round(bmp.width * s));
+    const dh = Math.max(h, Math.round(bmp.height * s));
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, Math.floor((w - dw) / 2), Math.floor((h - dh) / 2), dw, dh);
+    return bytesToBase64(await canvasPng(c));
+  }
   const ratio = bmp.width / bmp.height;
   const [w, h] = [
     [1024, 1536],
@@ -349,7 +376,10 @@ export async function buildRequest(draft, helpers, { seed, dryRun = false } = {}
   const v5 = draft.model.startsWith('nai-diffusion-5-');
   const chars = (draft.characters || []).filter((c) => c.enabled !== false);
   if (chars.length > caps.maxCharacters) throw new ApiError(`这个模型最多 ${caps.maxCharacters} 个角色`);
-  if (draft.vibes?.length && draft.precise?.length) throw new ApiError('Vibe 与精确参考不能同时使用');
+  const pc = caps.precise;
+  const precise = pc ? (draft.precise || []).filter((r) => preciseWire(r, pc)) : [];
+  if (medium && precise.length) throw new ApiError('有精确参考时只能用 High，请在模型里切换');
+  if (draft.vibes?.length && precise.length) throw new ApiError('Vibe 与精确参考不能同时使用');
   const picks = [];
   const resolve = (text, scope) => {
     if (dryRun) return text.replace(/__([^_*~\n]+?)(?:\*[^_]*)?__/g, '$1');
@@ -417,7 +447,7 @@ export async function buildRequest(draft, helpers, { seed, dryRun = false } = {}
     parameters.color_correct = false;
   }
   let pendingEncodes = 0;
-  if (draft.vibes?.length && caps.references) {
+  if (draft.vibes?.length && caps.vibe) {
     parameters.reference_image_multiple = [];
     parameters.reference_strength_multiple = [];
     parameters.reference_information_extracted_multiple = [];
@@ -429,17 +459,17 @@ export async function buildRequest(draft, helpers, { seed, dryRun = false } = {}
       parameters.reference_information_extracted_multiple.push(ref.info ?? 1);
     }
   }
-  if (draft.precise?.length && caps.references) {
+  if (precise.length) {
     parameters.director_reference_images = dryRun
-      ? draft.precise.map(() => 'pending')
-      : await Promise.all(draft.precise.map((r) => helpers.preciseImage(r)));
-    parameters.director_reference_descriptions = draft.precise.map((r) => ({
-      caption: { base_caption: r.type || 'character&style', char_captions: [] },
+      ? precise.map(() => 'pending')
+      : await Promise.all(precise.map((r) => helpers.preciseImage(r, draft.model)));
+    parameters.director_reference_descriptions = precise.map((r) => ({
+      caption: { base_caption: preciseWire(r, pc), char_captions: [] },
       legacy_uc: false,
     }));
-    parameters.director_reference_strength_values = draft.precise.map((r) => r.strength ?? 1);
-    parameters.director_reference_secondary_strength_values = draft.precise.map((r) => 1 - (r.fidelity ?? 1));
-    parameters.director_reference_information_extracted = draft.precise.map(() => 1);
+    parameters.director_reference_strength_values = precise.map((r) => Math.min(pc.strengthMax, Math.max(0, r.strength ?? 1)));
+    parameters.director_reference_secondary_strength_values = precise.map((r) => (pc.fidelity ? 1 - (r.fidelity ?? 1) : 0));
+    parameters.director_reference_information_extracted = precise.map(() => 1);
   }
   return { request: { input: prompt, model, action, parameters }, picks, pendingEncodes, seed: theSeed };
 }
@@ -447,8 +477,8 @@ export async function buildRequest(draft, helpers, { seed, dryRun = false } = {}
 export function estimate(req, subscription, count = 1, pendingEncodes = 0) {
   const p = req.parameters;
   const v5 = req.model.startsWith('nai-diffusion-5-');
+  // Opus covers the base price only; precise references are always charged (5 Anlas each)
   const free =
-    !p.director_reference_images?.length &&
     subscription?.active === true &&
     subscription.tier >= 3 &&
     p.width * p.height <= 1048576 &&
@@ -462,7 +492,7 @@ export function estimate(req, subscription, count = 1, pendingEncodes = 0) {
   const precise = 5 * (p.director_reference_images?.length || 0);
   const perImage = basePrice + vibeExtra + precise;
   const anlas = perImage * count + pendingEncodes * 2;
-  return { anlas, perImage, free: anlas === 0, known: !!subscription };
+  return { anlas, perImage, free: anlas === 0, baseFree: free, precise, known: !!subscription };
 }
 
 export async function generate(settings, req, { signal } = {}) {

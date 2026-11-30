@@ -2,31 +2,57 @@
 const UC_ALL = ['Heavy', 'Light', 'Furry Focus', 'Human Focus', 'None'];
 const UC_V4 = ['Heavy', 'Light', 'None'];
 
+// Precise Reference differs by generation (docs.novelai.net/en/image/precisereference):
+// V5 adds Outfit and "prefer same outfit", has no Fidelity, strength runs 0–5.
+export const PRECISE_V45 = { outfit: false, fidelity: true, strengthMax: 1 };
+export const PRECISE_V5 = { outfit: true, fidelity: false, strengthMax: 5 };
+export const PRECISE_KINDS = [
+  ['character', '角色'],
+  ['style', '画风'],
+  ['character&style', '角色和画风'],
+  ['costume', '服装'],
+];
+
+/** The value NovelAI expects for a reference: the kind plus V5's "prefer same outfit". null = not sent. */
+export function preciseWire(ref, pc) {
+  const kind = ref.type || 'character&style';
+  if (!pc) return null;
+  if (!pc.outfit) {
+    if (kind === 'costume') return null;
+    return kind === 'character_mainoutfit' ? 'character' : kind === 'character&style_anyoutfit' ? 'character&style' : kind;
+  }
+  if (kind === 'character') return keepsOutfit(ref) ? 'character_mainoutfit' : 'character';
+  if (kind === 'character&style') return keepsOutfit(ref) ? 'character&style' : 'character&style_anyoutfit';
+  return kind;
+}
+/** Default: on for Character & Style, off for Character (as in the official client). */
+export const keepsOutfit = (ref) => (ref.keepOutfit ?? ref.type !== 'character');
+
 export const MODELS = {
   'nai-diffusion-5-full': {
     name: 'V5 Full', effort: true, noise: false, qualities: ['None', 'Standard', 'Light'], ucPresets: UC_ALL,
-    maxCharacters: 22, references: false, img2img: true, defaults: { steps: 23, scale: 7 },
+    maxCharacters: 22, vibe: false, precise: PRECISE_V5, img2img: true, defaults: { steps: 23, scale: 7 },
   },
   'nai-diffusion-5-curated': {
     name: 'V5 Curated', effort: false, noise: false, qualities: ['None', 'Standard', 'Light'], ucPresets: UC_ALL,
-    maxCharacters: 22, references: false, img2img: true, defaults: { steps: 23, scale: 7 },
+    maxCharacters: 22, vibe: false, precise: PRECISE_V5, img2img: true, defaults: { steps: 23, scale: 7 },
   },
   'nai-diffusion-4-5-full': {
     name: 'V4.5 Full', effort: false, noise: true, qualities: ['None', 'Standard'], ucPresets: UC_ALL,
-    maxCharacters: 6, references: true, img2img: true, defaults: { steps: 23, scale: 5 },
+    maxCharacters: 6, vibe: true, precise: PRECISE_V45, img2img: true, defaults: { steps: 23, scale: 5 },
   },
   'nai-diffusion-4-5-curated': {
     name: 'V4.5 Curated', effort: false, noise: true, qualities: ['None', 'Standard'],
     ucPresets: ['Heavy', 'Light', 'Human Focus', 'None'],
-    maxCharacters: 6, references: true, img2img: true, defaults: { steps: 23, scale: 5 },
+    maxCharacters: 6, vibe: true, precise: PRECISE_V45, img2img: true, defaults: { steps: 23, scale: 5 },
   },
   'nai-diffusion-4-full': {
     name: 'V4 Full', effort: false, noise: true, qualities: ['None', 'Standard'], ucPresets: UC_V4,
-    maxCharacters: 6, references: false, img2img: false, defaults: { steps: 23, scale: 5.5 },
+    maxCharacters: 6, vibe: false, precise: null, img2img: false, defaults: { steps: 23, scale: 5.5 },
   },
   'nai-diffusion-4-curated-preview': {
     name: 'V4 Curated', effort: false, noise: true, qualities: ['None', 'Standard'], ucPresets: UC_V4,
-    maxCharacters: 6, references: false, img2img: false, defaults: { steps: 23, scale: 5.5 },
+    maxCharacters: 6, vibe: false, precise: null, img2img: false, defaults: { steps: 23, scale: 5.5 },
   },
 };
 export const MODEL_ORDER = Object.keys(MODELS);
@@ -143,10 +169,15 @@ export function normalizeDraft(d) {
   d.characters ||= [];
   d.vibes ||= [];
   d.precise ||= [];
-  if (!caps.references) {
-    d.vibes = [];
-    d.precise = [];
+  if (!caps.vibe) d.vibes = [];
+  const pc = caps.precise;
+  if (!pc) d.precise = [];
+  else {
+    if (!pc.outfit) d.precise = d.precise.filter((r) => r.type !== 'costume');
+    for (const r of d.precise) r.strength = Math.min(pc.strengthMax, Math.max(0, Number(r.strength ?? 1)));
   }
+  // Medium cannot take precise references
+  if (caps.effort && d.effort === 'Medium' && d.precise.length) d.effort = 'High';
   if (!caps.img2img) d.base = null;
   return d;
 }

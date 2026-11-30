@@ -2237,3 +2237,48 @@ html.has-bg .gen-bar {
   padding: 6px 12px;
   border-radius: 10px;
 }
+
+/* storage */
+.storage-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  margin-bottom: 4px;
+  font-size: 13.5px;
+}
+.su-total {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--line);
+}
+.su-total b {
+  font-size: 18px;
+}
+.su-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--muted);
+}
+.su-row b,
+.su-total b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+.su-row small,
+.su-total small {
+  color: var(--faint);
+  font-size: 11.5px;
+}
+.card-title.sub {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}

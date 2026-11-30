@@ -103,3 +103,32 @@ export function uid(prefix = '') {
   const r = crypto.getRandomValues(new Uint32Array(2));
   return prefix + Date.now().toString(36) + r[0].toString(36) + r[1].toString(36).slice(0, 4);
 }
+
+export async function keys(name) {
+  return wrap((await store(name)).getAllKeys());
+}
+
+/** Replaces the stored image (after compression) and its record in one transaction. */
+export async function replaceImageData(record, row) {
+  const db = await open();
+  const tx = db.transaction(['images', 'blobs'], 'readwrite');
+  tx.objectStore('images').put(record);
+  tx.objectStore('blobs').put(row);
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(record);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('存储空间不足或写入失败'));
+  });
+}
+
+export async function deleteMany(name, ids) {
+  if (!ids.length) return;
+  const db = await open();
+  const tx = db.transaction(name, 'readwrite');
+  const s = tx.objectStore(name);
+  for (const id of ids) s.delete(id);
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}

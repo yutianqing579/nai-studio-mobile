@@ -4,6 +4,7 @@ import * as nai from './nai.js';
 import { DEFAULT_DRAFT, normalizeDraft, MODELS } from './models.js';
 import { readPngDeep, summaryFromMeta, searchTagsFromText, metaToDraft } from './png.js';
 import { keepScreenOn, bytesToBase64 } from './native.js';
+import { rowToPng } from './storage.js';
 
 export const DEFAULT_SETTINGS = {
   connection: 'official',
@@ -22,6 +23,9 @@ export const DEFAULT_SETTINGS = {
   bgDim: 0.55,
   bgBlur: 0,
   librarySort: 'new',
+  storeCompressAfter: 30,
+  storeKeepFavorites: true,
+  trashAutoDays: 30,
   promptMode: 'chips',
   showTranslation: true,
   autoSave: true,
@@ -98,21 +102,32 @@ const urlCache = new Map();
 export async function blobs(id) {
   return db.get('blobs', id);
 }
+const URL_CACHE_MAX = 500;
 export async function thumbUrl(id) {
-  if (urlCache.has(id)) return urlCache.get(id);
+  if (urlCache.has(id)) {
+    const u = urlCache.get(id);
+    urlCache.delete(id); // keep the most recently used at the end
+    urlCache.set(id, u);
+    return u;
+  }
   const b = await db.get('blobs', id);
   if (!b) return '';
   const url = URL.createObjectURL(b.thumb || b.png);
   urlCache.set(id, url);
+  if (urlCache.size > URL_CACHE_MAX) {
+    const [oldId, oldUrl] = urlCache.entries().next().value;
+    urlCache.delete(oldId);
+    setTimeout(() => URL.revokeObjectURL(oldUrl), 30000);
+  }
   return url;
 }
 export async function fullUrl(id) {
   const b = await db.get('blobs', id);
   return b ? URL.createObjectURL(b.png) : '';
 }
+/** PNG bytes with generation info (compressed images are turned back into PNG). */
 export async function pngBytes(id) {
-  const b = await db.get('blobs', id);
-  return b ? new Uint8Array(await b.png.arrayBuffer()) : null;
+  return rowToPng(await db.get('blobs', id));
 }
 
 export function imageById(id) {
@@ -164,6 +179,8 @@ export async function updateImages(ids, patch) {
   for (const img of state.images) {
     if (!set.has(img.id)) continue;
     Object.assign(img, typeof patch === 'function' ? patch(img) : patch);
+    if (img.trashed && !img.trashedAt) img.trashedAt = Date.now();
+    if (!img.trashed) delete img.trashedAt;
     changed.push(img);
   }
   await db.putMany('images', changed);
@@ -242,8 +259,21 @@ export async function refreshSubscription() {
 
 // ---------- references ----------
 /** Reference images are kept in the blobs store under ref_ ids. */
+/** Stores a reference picture once: the same picture added again reuses the stored copy. */
 export async function storeReference(blob) {
-  const id = db.uid('ref_');
+  let id = null;
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    id = 'ref_' + [...new Uint8Array(digest).slice(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const have = await db.get('blobs', id);
+    if (have?.png) {
+      const bmp = await createImageBitmap(have.png);
+      return { key: id, width: bmp.width, height: bmp.height };
+    }
+  } catch {
+    id = null;
+  }
+  id ||= db.uid('ref_');
   const { thumb, width, height } = await nai.makeThumb(blob, 320);
   await db.put('blobs', { id, png: blob, thumb });
   return { key: id, width, height };
@@ -281,10 +311,10 @@ export const helpers = {
     await db.put('vibes', { id: k, encoding, createdAt: Date.now() });
     return encoding;
   },
-  async preciseImage(ref) {
+  async preciseImage(ref, model) {
     const blob = await referenceBlob(ref.key);
     if (!blob) throw new nai.ApiError('精确参考图不见了，请重新添加');
-    return nai.preciseImage(blob);
+    return nai.preciseImage(blob, model);
   },
 };
 

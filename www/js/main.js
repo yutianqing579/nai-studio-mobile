@@ -9,6 +9,7 @@ import { materialsView } from './materials.js';
 import { settingsView } from './settings.js';
 import { base64ToBytes } from './native.js';
 import { applyTheme } from './theme.js';
+import { scheduleMaintenance } from './storage.js';
 
 const TABS = [
   ['workbench', '工作台', 'ri-quill-pen-line', 'ri-quill-pen-fill'],
@@ -68,6 +69,9 @@ async function boot() {
 
   on('navigate', goto);
   on('use-reference', ({ kind, blob }) => views.workbench.addReference(kind, blob));
+  // storage upkeep: once after start-up, and some time after each finished generation
+  scheduleMaintenance(8000);
+  on('generated', () => scheduleMaintenance(60000));
 
   window.__onBack = () => {
     if (handleBack()) return true;
