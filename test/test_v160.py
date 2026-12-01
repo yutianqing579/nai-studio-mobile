@@ -285,6 +285,8 @@ def run(page):
     n1 = len(requests)
     page.evaluate("import('/js/store.js').then(s => { s.enqueue(s.state.draft, 3); })")
     page.wait_for_timeout(200)
+    bar_text = page.locator('.queue-bar').inner_text()
+    check('while generating the queue bar shows no stray "null"', 'null' not in bar_text and '暂停' in bar_text and '停止' in bar_text, bar_text)
     page.locator('.queue-bar .btn', has_text='暂停').click()
     page.wait_for_timeout(1800)
     q = page.evaluate("import('/js/store.js').then(s => s.queueSummary())")
@@ -572,6 +574,7 @@ def run(page):
     page.click('.nav-item[data-tab=library]')
     page.wait_for_timeout(500)
     tile = lambda key: page.locator(f".library .tile:has(img[data-id='{page.evaluate('window.__ids')[key]}'])")
+    check('the library header shows no stray "null"', 'null' not in page.locator('.library .lib-top').inner_text())
     check('nothing is blurred while the switch is off', page.locator('.library .tile.blurred').count() == 0 and page.locator('.library .icon-btn[title="暂时显示全部"]').count() == 0)
     page.click('.nav-item[data-tab=settings]')
     page.wait_for_timeout(300)
@@ -618,7 +621,7 @@ def run(page):
     check('switching off clears all blur', page.locator('.blurred').count() == 0)
 
     problems = page.evaluate('window.__domProblems')
-    check('no array or object turned into text', not problems, '; '.join(problems[:5]))
+    check('nothing stray turned into text (arrays, objects, null)', not problems, '; '.join(problems[:5]))
 
 
 errors = []

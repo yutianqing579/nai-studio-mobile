@@ -67,6 +67,15 @@ export function handleBack() {
   return false;
 }
 
+/**
+ * Replaces el's children like replaceChildren, but skips null / undefined / booleans and flattens arrays.
+ * (replaceChildren itself turns null into the text "null".)
+ */
+export function fill(el, ...kids) {
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && typeof k !== 'boolean'));
+  return el;
+}
+
 // ---------- long press (optionally followed by a drag) ----------
 /**
  * Android's WebView runs its own long press at about 400 ms (context menu, dragging an image) and may

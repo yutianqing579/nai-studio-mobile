@@ -1,5 +1,5 @@
 // Workbench: the draft, references, parameters and generating.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, segmented, toggle, slider, field, debounce, longPress } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, segmented, toggle, slider, field, debounce, longPress, fill } from './ui.js';
 import { promptEditor } from './editor.js';
 import * as store from './store.js';
 import { state, setDraft, replaceDraft, on, emit } from './store.js';
@@ -196,7 +196,8 @@ export function workbenchView({ goto }) {
       // only the seconds change every tick; the buttons stay put so a tap never lands on a replaced one
       const secs = h('span.muted');
       const drawSecs = () => (secs.textContent = run ? ` · ${Math.round((Date.now() - run.startedAt) / 1000)}s` : '');
-      queueBar.replaceChildren(
+      fill(
+        queueBar,
         run ? h('div.spinner') : icon(q.paused ? 'ri-pause-circle-line' : 'ri-time-line'),
         text(label, left ? ` · 还剩 ${left} 张` : '', q.held ? h('span.muted', {}, ` · 暂缓 ${q.held}`) : null, secs),
         q.paused
@@ -211,7 +212,8 @@ export function workbenchView({ goto }) {
       if (run) tick = setInterval(drawSecs, 1000);
     } else if (lastFail) {
       queueBar.className = 'queue-bar error';
-      queueBar.replaceChildren(
+      fill(
+        queueBar,
         icon('ri-error-warning-line'),
         text(lastFail.error || '生成失败'),
         lastFail.draft ? btn('重试', () => store.retryJob(lastFail), { cls: 'ghost small' }) : null,
@@ -238,7 +240,8 @@ export function workbenchView({ goto }) {
     const draw = () => {
       const q = store.queueSummary();
       const batches = store.queueBatches();
-      head.replaceChildren(
+      fill(
+        head,
         h('div.queue-status', {}, q.paused ? '已暂停' : q.running ? '生成中' : batches.length ? '排队中' : '队列是空的', q.waiting || q.held ? h('span.muted', {}, ` · 待生成 ${q.waiting} 张${q.held ? `，暂缓 ${q.held} 张` : ''}`) : null),
         h('div.spacer'),
         q.paused ? btn('继续', () => store.resumeQueue(), { cls: 'primary small', iconName: 'ri-play-fill' }) : q.waiting ? btn('暂停', () => store.pauseQueue(), { cls: 'ghost small', iconName: 'ri-pause-fill' }) : null,

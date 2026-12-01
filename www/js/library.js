@@ -1,5 +1,5 @@
 // Image library: grid, search, filters, collections, details and actions.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider, longPress } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider, longPress, fill } from './ui.js';
 import * as store from './store.js';
 import { state, on, emit, saveSettings } from './store.js';
 import { MODELS, DIRECTOR_TOOLS, EMOTIONS } from './models.js';
@@ -74,7 +74,8 @@ export function libraryView() {
   });
 
   function renderHeader() {
-    header.replaceChildren(
+    fill(
+      header,
       h('div.search-wrap', {}, icon('ri-search-line'), search),
       iconBtn('ri-filter-3-line', filterMenu, { title: '筛选', cls: filter.model || filter.source ? 'on' : '' }),
       iconBtn('ri-upload-2-line', importImages, { title: '导入图片' }),
