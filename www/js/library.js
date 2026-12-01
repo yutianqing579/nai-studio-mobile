@@ -1,5 +1,5 @@
 // Image library: grid, search, filters, collections, details and actions.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider, longPress } from './ui.js';
 import * as store from './store.js';
 import { state, on, emit, saveSettings } from './store.js';
 import { MODELS, DIRECTOR_TOOLS, EMOTIONS } from './models.js';
@@ -270,7 +270,7 @@ export function libraryView() {
   }
 
   function card(img) {
-    const im = h('img', { alt: '', 'data-id': img.id });
+    const im = h('img', { alt: '', 'data-id': img.id, draggable: false }); // otherwise WebView's long press drags the picture
     io.observe(im);
     const el = h(
       'button.tile' + (selected.has(img.id) ? '.selected' : ''),
@@ -280,31 +280,26 @@ export function libraryView() {
       !img.hasMeta ? h('span.tile-badge', {}, '无信息') : null,
       selecting ? h('span.tile-check', {}, icon(selected.has(img.id) ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line')) : null,
     );
-    let pressTimer;
-    let longPressed = false;
-    el.addEventListener('pointerdown', () => {
-      longPressed = false;
-      pressTimer = setTimeout(() => {
-        longPressed = true;
-        if (!selecting) {
-          setSelecting(true);
-          selected.add(img.id);
-          renderGrid();
-          renderSelBar();
-          navigator.vibrate?.(20);
-        }
-      }, 500);
-    });
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => el.addEventListener(ev, () => clearTimeout(pressTimer)));
-    el.addEventListener('click', () => {
-      if (longPressed) return;
-      if (selecting) {
-        if (selected.has(img.id)) selected.delete(img.id);
-        else selected.add(img.id);
-        el.classList.toggle('selected', selected.has(img.id));
-        el.querySelector('.tile-check').replaceChildren(icon(selected.has(img.id) ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line'));
+    const toggleTile = () => {
+      if (selected.has(img.id)) selected.delete(img.id);
+      else selected.add(img.id);
+      el.classList.toggle('selected', selected.has(img.id));
+      el.querySelector('.tile-check')?.replaceChildren(icon(selected.has(img.id) ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line'));
+      renderSelBar();
+    };
+    // long press: start picking with this image (or flip it when already picking)
+    longPress(el, {
+      onLong: () => {
+        if (selecting) return toggleTile();
+        setSelecting(true);
+        selected.add(img.id);
+        renderGrid();
         renderSelBar();
-      } else openDetail(img.id, list.map((x) => x.id));
+      },
+    });
+    el.addEventListener('click', () => {
+      if (selecting) toggleTile();
+      else openDetail(img.id, list.map((x) => x.id));
     });
     return el;
   }

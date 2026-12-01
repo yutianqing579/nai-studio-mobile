@@ -16,6 +16,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -604,6 +605,16 @@ public class MainActivity extends Activity {
                 public void run() {
                     if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            });
+        }
+
+        /** Short system haptic tick (long press picked up, drag started). Follows the phone's haptic setting. */
+        @JavascriptInterface
+        public void haptic() {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (web != null) web.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 }
             });
         }

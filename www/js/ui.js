@@ -1,10 +1,15 @@
 // Small DOM helpers: element builder, toasts, bottom sheets, dialogs and the back stack.
+import { haptic } from './native.js';
 
 export function h(tag, attrs = {}, ...children) {
   const [name, ...classes] = tag.split('.');
   const el = document.createElement(name || 'div');
   if (classes.length) el.className = classes.join(' ');
   for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'draggable') {
+      el.draggable = !!v;
+      continue;
+    }
     if (v === undefined || v === null || v === false) continue;
     if (k === 'class') el.className = [el.className, v].filter(Boolean).join(' ');
     else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
@@ -60,6 +65,177 @@ export function handleBack() {
     return true;
   }
   return false;
+}
+
+// ---------- long press (optionally followed by a drag) ----------
+/**
+ * Android's WebView runs its own long press at about 400 ms (context menu, dragging an image) and may
+ * cancel the pointer when it does. So we fire a little earlier, also take its `contextmenu` as the long
+ * press, and drive a touch drag with touch events, which keep coming to the element even if the
+ * pointer gets cancelled. A click right after a long press is swallowed.
+ * opts: { delay, slop, onLong(p) → return true to start a drag, onMove(x, y), onEnd(x, y, dropped) }
+ */
+// The click that may follow a long press is dropped wherever it lands: the pressed element is often
+// re-drawn by then. The guard lifts shortly after the finger comes up, or at the next press.
+let tapGuard = false;
+let dropGuard = null;
+function guardNextClick() {
+  dropGuard?.();
+  tapGuard = true;
+  let timer = null;
+  const ends = ['pointerup', 'touchend', 'mouseup'];
+  const done = () => {
+    ends.forEach((n) => window.removeEventListener(n, done, true));
+    timer = setTimeout(clear, 400);
+  };
+  const clear = () => {
+    ends.forEach((n) => window.removeEventListener(n, done, true));
+    window.removeEventListener('pointerdown', clear, true);
+    clearTimeout(timer);
+    tapGuard = false;
+    dropGuard = null;
+  };
+  dropGuard = clear;
+  ends.forEach((n) => window.addEventListener(n, done, true));
+  window.addEventListener('pointerdown', clear, true); // a new press is a new gesture
+}
+window.addEventListener(
+  'click',
+  (e) => {
+    if (!tapGuard) return;
+    tapGuard = false;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },
+  true,
+);
+
+export function longPress(el, { delay = 380, slop = 10, onLong, onMove, onEnd } = {}) {
+  let start = null;
+  let timer = null;
+  let armed = false;
+  let dragging = false;
+  let touchId = null;
+  let last = { x: 0, y: 0 };
+  const disarm = () => {
+    armed = false;
+    clearTimeout(timer);
+    timer = null;
+  };
+
+  function fire() {
+    if (!armed || !start) return;
+    disarm();
+    guardNextClick();
+    haptic();
+    const drag = onLong?.({ ...start }) === true && !!onMove;
+    if (!drag) {
+      start = null;
+      return;
+    }
+    dragging = true;
+    if (start.type !== 'touch') {
+      window.addEventListener('pointermove', pMove, true);
+      window.addEventListener('pointerup', pUp, true);
+      window.addEventListener('pointercancel', pCancel, true);
+    }
+  }
+
+  function finish(dropped, p) {
+    if (!dragging) return;
+    dragging = false;
+    window.removeEventListener('pointermove', pMove, true);
+    window.removeEventListener('pointerup', pUp, true);
+    window.removeEventListener('pointercancel', pCancel, true);
+    if (p) last = { x: p.clientX, y: p.clientY };
+    start = null;
+    touchId = null;
+    onEnd?.(last.x, last.y, dropped);
+  }
+  const pMove = (e) => {
+    if (!start || e.pointerId !== start.id) return;
+    last = { x: e.clientX, y: e.clientY };
+    onMove(last.x, last.y);
+  };
+  const pUp = (e) => start && e.pointerId === start.id && finish(true, e);
+  const pCancel = (e) => start && e.pointerId === start.id && finish(false, e);
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button > 0 || dragging) return;
+    start = { x: e.clientX, y: e.clientY, id: e.pointerId, type: e.pointerType };
+    last = { x: e.clientX, y: e.clientY };
+    disarm();
+    armed = true;
+    timer = setTimeout(fire, delay);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!armed || !start || e.pointerId !== start.id) return;
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > slop) {
+      disarm(); // it is a scroll
+      start = null;
+    }
+  });
+  el.addEventListener('pointerup', () => {
+    if (dragging) return;
+    disarm();
+    start = null;
+  });
+  el.addEventListener('pointercancel', () => {
+    if (dragging || !armed) return;
+    // this may be WebView starting its own long press: let its contextmenu, if any, still count
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      disarm();
+      start = null;
+    }, 150);
+  });
+  el.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (armed) fire();
+  });
+  el.addEventListener('dragstart', (e) => e.preventDefault());
+
+  // touch drags follow the finger with touch events
+  el.addEventListener(
+    'touchstart',
+    (e) => {
+      if (!dragging && e.touches.length === 1) touchId = e.changedTouches[0].identifier;
+    },
+    { passive: true },
+  );
+  const ourTouch = (list) => (touchId === null ? list[0] : [...list].find((t) => t.identifier === touchId));
+  el.addEventListener(
+    'touchmove',
+    (e) => {
+      if (!dragging || start?.type !== 'touch') return;
+      e.preventDefault(); // the page must not scroll under the finger
+      const t = ourTouch(e.touches);
+      if (!t) return;
+      last = { x: t.clientX, y: t.clientY };
+      onMove(last.x, last.y);
+    },
+    { passive: false },
+  );
+  el.addEventListener('touchend', (e) => {
+    if (!dragging || start?.type !== 'touch') return;
+    const t = ourTouch(e.changedTouches);
+    if (t) finish(true, t);
+  });
+  el.addEventListener('touchcancel', (e) => {
+    if (!dragging || start?.type !== 'touch') return;
+    finish(false, ourTouch(e.changedTouches));
+  });
+
+  return { cancel: () => finish(false), get dragging() { return dragging; } };
+}
+
+/** The nearest ancestor that scrolls vertically (or the page). */
+export function scrollParent(el) {
+  for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight + 1) return n;
+  }
+  return document.scrollingElement || document.documentElement;
 }
 
 // ---------- toast ----------

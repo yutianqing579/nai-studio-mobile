@@ -56,6 +56,10 @@ body {
   overscroll-behavior: none;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
+}
+img {
+  -webkit-user-drag: none;
 }
 input,
 textarea,
@@ -455,6 +459,7 @@ i[class*=' ri-'] {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  position: relative;
 }
 .chip {
   display: inline-flex;
@@ -470,6 +475,30 @@ i[class*=' ri-'] {
 }
 .chip:active {
   background: var(--surface-3);
+}
+.chip.chip-placeholder {
+  opacity: 0.35;
+  outline: 2px dashed var(--accent);
+  outline-offset: 1px;
+}
+.chip-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 200;
+  margin: 0;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  background: var(--surface-3);
+  border-color: var(--accent);
+  box-shadow: var(--shadow);
+  opacity: 0.96;
+}
+.prompt-editor.reordering .chip-add {
+  opacity: 0.4;
+}
+.chip-drag-hint {
+  margin-top: 10px;
 }
 .chip.small {
   display: inline-block;
@@ -1072,6 +1101,7 @@ body.kb .gen-bar {
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
 }
 .tile.selected {
   outline: 3px solid var(--accent);

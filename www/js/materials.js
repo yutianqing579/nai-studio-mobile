@@ -1,5 +1,5 @@
 // Materials: reusable prompt snippets, characters, packs and random pools.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, segmented, field, pushBack } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, segmented, field, pushBack, longPress } from './ui.js';
 import { savePackDialog, applyPackDialog, editPackDialog, addToPack, addToPackMenu, packSummary } from './packs.js';
 import * as store from './store.js';
 import { state, on, setDraft, emit } from './store.js';
@@ -85,68 +85,30 @@ export function materialsView() {
 
   // ---------- long press, then drag onto a pack ----------
   function draggable(row, m) {
-    let timer = null;
-    let start = null;
     let drag = null;
-    let suppressClick = false;
-    const HOLD = 420;
-    const cancelHold = () => {
-      clearTimeout(timer);
-      timer = null;
-    };
-    row.addEventListener('contextmenu', (e) => e.preventDefault());
-    row.addEventListener('pointerdown', (e) => {
-      if (e.button > 0) return;
-      start = { x: e.clientX, y: e.clientY, id: e.pointerId, type: e.pointerType };
-      suppressClick = false;
-      timer = setTimeout(() => {
-        timer = null;
-        if (start) begin(start.id, start.x, start.y, start.type);
-      }, HOLD);
+    const lp = longPress(row, {
+      onLong: (p) => {
+        begin(p.x, p.y);
+        return true;
+      },
+      onMove: (x, y) => drag && move(x, y),
+      onEnd: async (x, y, dropped) => {
+        if (!drag) return;
+        const target = dropped ? targetAt(x, y) : null;
+        end();
+        if (target) {
+          const pack = target === '__new' ? null : state.materials.find((x) => x.id === target);
+          await addToPack(m, pack);
+        }
+      },
     });
-    row.addEventListener('pointermove', (e) => {
-      if (!start || e.pointerId !== start.id) return;
-      if (timer && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) cancelHold(); // it is a scroll
-      if (drag) move(e.clientX, e.clientY);
-    });
-    const finish = async (e, dropped) => {
-      if (!start || e.pointerId !== start.id) return;
-      cancelHold();
-      start = null;
-      if (!drag) return;
-      const target = dropped ? targetAt(e.clientX, e.clientY) : null;
-      end();
-      suppressClick = true;
-      if (target) {
-        const pack = target === '__new' ? null : state.materials.find((x) => x.id === target);
-        await addToPack(m, pack);
-      }
-    };
-    row.addEventListener('pointerup', (e) => finish(e, true));
-    row.addEventListener('pointercancel', (e) => finish(e, false));
-    // once dragging, the page must not scroll under the finger
-    row.addEventListener('touchmove', (e) => {
-      if (drag) e.preventDefault();
-    }, { passive: false });
-    row.addEventListener('click', (e) => {
-      if (suppressClick) {
-        suppressClick = false;
-        e.preventDefault();
-        return;
-      }
-      open(m);
-    });
+    row.addEventListener('click', () => open(m));
 
-    function begin(pointerId, x, y, type) {
-      if (type === 'mouse')
-        try {
-          row.setPointerCapture(pointerId);
-        } catch {}
-      navigator.vibrate?.(15);
+    function begin(x, y) {
       row.classList.add('dragging');
       const ghost = h('div.drag-ghost', {}, icon(m.kind === 'character' ? 'ri-user-star-line' : 'ri-bookmark-3-line'), h('span', {}, m.name));
       document.body.append(ghost);
-      drag = { ghost, over: null, release: pushBack(() => end()) };
+      drag = { ghost, over: null, release: pushBack(() => lp.cancel()) };
       showTargets();
       move(x, y);
     }

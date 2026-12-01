@@ -1,5 +1,5 @@
 // Prompt editor: tags as chips with Chinese translations, or plain text.
-import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl } from './ui.js';
+import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack } from './ui.js';
 import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken } from './prompt.js';
 import * as dict from './dict.js';
 import { state, on, pools, promptModeOf, setPromptMode } from './store.js';
@@ -242,6 +242,7 @@ export function promptEditor(opts) {
         }, { iconName: 'ri-file-copy-line', cls: 'ghost small' }),
         btn('词典', () => editTranslation(chip.text), { iconName: 'ri-translate-2', cls: 'ghost small' }),
       ),
+      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置') : null,
     );
     const s = sheet({
       title: '编辑 Tag',
@@ -305,7 +306,142 @@ export function promptEditor(opts) {
     });
   }
 
+  // ---------- long press a tag, then drag it to its new place ----------
+  const LIFT = 22; // the picked-up tag floats a little above the finger so it stays visible
+  let rd = null;
+
+  function startReorder(el, p, lp) {
+    const wrap = el.parentElement;
+    if (rd || !wrap || wrap.querySelectorAll(':scope > .chip').length < 2) return false;
+    const r = el.getBoundingClientRect();
+    const ghost = el.cloneNode(true);
+    ghost.classList.add('chip-ghost');
+    ghost.style.width = r.width + 'px';
+    document.body.append(ghost);
+    el.classList.add('chip-placeholder');
+    root.classList.add('reordering');
+    rd = {
+      el,
+      wrap,
+      ghost,
+      w: r.width,
+      h: r.height,
+      dx: p.x - r.left,
+      dy: p.y - r.top,
+      x: p.x,
+      y: p.y,
+      scroller: scrollParent(wrap),
+      lockUntil: 0,
+      raf: 0,
+      release: pushBack(() => lp.cancel()),
+    };
+    drawGhost();
+    rd.raf = requestAnimationFrame(autoScroll);
+    return true;
+  }
+
+  function drawGhost() {
+    rd.ghost.style.transform = `translate(${rd.x - rd.dx}px, ${rd.y - rd.dy - LIFT}px) scale(1.06)`;
+  }
+
+  function moveReorder(x, y) {
+    if (!rd) return;
+    rd.x = x;
+    rd.y = y;
+    drawGhost();
+    placeHolder();
+  }
+
+  /** Moves the placeholder next to the tag nearest the floating copy. Uses layout boxes, not animated ones. */
+  function placeHolder() {
+    if (!rd || performance.now() < rd.lockUntil) return;
+    const { wrap, el } = rd;
+    const wr = wrap.getBoundingClientRect();
+    const cx = rd.x - rd.dx + rd.w / 2 - wr.left;
+    const cy = rd.y - rd.dy - LIFT + rd.h / 2 - wr.top;
+    const box = (c) => ({ l: c.offsetLeft, t: c.offsetTop, r: c.offsetLeft + c.offsetWidth, b: c.offsetTop + c.offsetHeight });
+    const pb = box(el);
+    if (cx >= pb.l && cx <= pb.r && cy >= pb.t && cy <= pb.b) return;
+    const others = [...wrap.querySelectorAll(':scope > .chip')].filter((c) => c !== el);
+    let best = null;
+    let bestD = Infinity;
+    let after = false;
+    let lowest = -Infinity;
+    for (const c of others) {
+      const b = box(c);
+      lowest = Math.max(lowest, b.b);
+      const ddx = cx < b.l ? b.l - cx : cx > b.r ? cx - b.r : 0;
+      const ddy = cy < b.t ? b.t - cy : cy > b.b ? cy - b.b : 0;
+      const d = ddy * 1000 + ddx; // nearest line first, then nearest tag in that line
+      if (d < bestD) {
+        bestD = d;
+        best = c;
+        after = cx > (b.l + b.r) / 2;
+      }
+    }
+    if (!best) return;
+    let ref = after ? best.nextElementSibling : best;
+    if (cy > lowest + 4) ref = addWrap; // below every tag: to the end
+    if (ref === el || el.nextElementSibling === ref) return;
+    flip(() => wrap.insertBefore(el, ref));
+    rd.lockUntil = performance.now() + 60;
+  }
+
+  /** Slides the other tags from where they were to where they are now. */
+  function flip(mutate) {
+    const els = [...rd.wrap.querySelectorAll(':scope > .chip')].filter((c) => c !== rd.el);
+    const before = new Map(els.map((c) => [c, c.getBoundingClientRect()]));
+    mutate();
+    for (const c of els) {
+      const a = before.get(c);
+      const b = c.getBoundingClientRect();
+      const dx = a.left - b.left;
+      const dy = a.top - b.top;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      c.style.transition = 'none';
+      c.style.transform = `translate(${dx}px, ${dy}px)`;
+      c.getBoundingClientRect();
+      c.style.transition = 'transform 140ms ease';
+      c.style.transform = '';
+    }
+  }
+
+  /** Scrolls the page while the finger is held near its top or bottom edge. */
+  function autoScroll() {
+    if (!rd) return;
+    const sc = rd.scroller;
+    const page = sc === document.scrollingElement || sc === document.documentElement;
+    const r = page ? { top: 0, bottom: innerHeight } : sc.getBoundingClientRect();
+    const top = Math.max(r.top, 0);
+    const bottom = Math.min(r.bottom, innerHeight);
+    const zone = 70;
+    let v = 0;
+    if (rd.y < top + zone) v = -((top + zone - rd.y) / zone) * 16;
+    else if (rd.y > bottom - zone) v = ((rd.y - (bottom - zone)) / zone) * 16;
+    if (v) {
+      const was = sc.scrollTop;
+      sc.scrollTop += Math.max(-18, Math.min(18, v));
+      if (sc.scrollTop !== was) placeHolder();
+    }
+    rd.raf = requestAnimationFrame(autoScroll);
+  }
+
+  function endReorder(dropped) {
+    if (!rd) return;
+    const { el, wrap, ghost } = rd;
+    cancelAnimationFrame(rd.raf);
+    ghost.remove();
+    rd.release();
+    rd = null;
+    el.classList.remove('chip-placeholder');
+    root.classList.remove('reordering');
+    const order = [...wrap.querySelectorAll(':scope > .chip')].map((c) => Number(c.dataset.i));
+    if (!dropped || !el.isConnected || order.length !== chips.length || order.every((v, k) => v === k)) return renderBody();
+    commit(order.map((k) => chips[k]));
+  }
+
   function renderBody() {
+    if (rd) return endReorder(false);
     renderHead();
     if (currentMode() === 'text') {
       const ta = h('textarea.input.pe-text', { value: opts.get(), rows: 4, placeholder: opts.placeholder || '' });
@@ -335,17 +471,20 @@ export function promptEditor(opts) {
       const tr = showTr ? translateChip(chip) : '';
       const cls =
         chip.kind === 'random' ? '.random' : chip.kind === 'text' ? '.textblock' : chip.weight > 1.001 ? '.up' : chip.weight < 0.999 ? '.down' : '';
-      wrap.insertBefore(
-        h(
-          'button.chip' + cls,
-          { type: 'button', onclick: () => chipSheet(i) },
-          chip.kind === 'random' ? icon('ri-dice-line') : null,
-          h('span.chip-main', {}, chip.text),
-          chip.kind === 'tag' && Math.abs(chip.weight - 1) > 0.001 ? h('span.chip-w', {}, fmtWeight(chip.weight)) : null,
-          tr ? h('span.chip-sub', {}, tr) : null,
-        ),
-        addWrap,
+      const el = h(
+        'button.chip' + cls,
+        { type: 'button', onclick: () => chipSheet(i), 'data-i': String(i) },
+        chip.kind === 'random' ? icon('ri-dice-line') : null,
+        h('span.chip-main', {}, chip.text),
+        chip.kind === 'tag' && Math.abs(chip.weight - 1) > 0.001 ? h('span.chip-w', {}, fmtWeight(chip.weight)) : null,
+        tr ? h('span.chip-sub', {}, tr) : null,
       );
+      const lp = longPress(el, {
+        onLong: (p) => startReorder(el, p, lp),
+        onMove: (x, y) => moveReorder(x, y),
+        onEnd: (x, y, dropped) => endReorder(dropped),
+      });
+      wrap.insertBefore(el, addWrap);
     });
     addInput.placeholder = chips.length ? '添加…' : opts.placeholder || '输入英文 Tag 或中文搜索';
   }

@@ -152,6 +152,15 @@ export function keepScreenOn(on) {
   NB?.keepScreenOn(!!on);
 }
 
+/** A short haptic tick. Native builds use the system haptic (no permission needed, follows the phone's setting). */
+export function haptic() {
+  if (NB && typeof NB.haptic === 'function') NB.haptic();
+  else
+    try {
+      navigator.vibrate?.(15);
+    } catch {}
+}
+
 export function setBarColor(color) {
   NB?.setBarColor(color);
 }
