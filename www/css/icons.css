@@ -65,8 +65,10 @@
 .ri-gallery-upload-line:before{content:"\eda7"}
 .ri-git-branch-line:before{content:"\edbd"}
 .ri-github-line:before{content:"\edcb"}
+.ri-global-line:before{content:"\edcf"}
 .ri-heart-3-fill:before{content:"\ee0a"}
 .ri-heart-3-line:before{content:"\ee0b"}
+.ri-history-line:before{content:"\ee17"}
 .ri-image-2-line:before{content:"\ee45"}
 .ri-image-add-line:before{content:"\ee47"}
 .ri-image-edit-line:before{content:"\ee49"}
@@ -76,6 +78,7 @@
 .ri-information-line:before{content:"\ee59"}
 .ri-lightbulb-line:before{content:"\eea9"}
 .ri-list-check-2:before{content:"\eeb9"}
+.ri-loader-4-line:before{content:"\eec6"}
 .ri-lock-line:before{content:"\eece"}
 .ri-lock-unlock-line:before{content:"\eed2"}
 .ri-magic-line:before{content:"\eeea"}

@@ -3,6 +3,7 @@ import { h, icon, iconBtn, sheet, toast, choose, promptDialog, confirmDialog } f
 import * as dict from './dict.js';
 import { state, setDraft, emit } from './store.js';
 import { copyText } from './native.js';
+import * as danbooru from './danbooru.js';
 
 export function dictView() {
   const el = h('div.view.dictionary');
@@ -40,7 +41,13 @@ export function dictView() {
       results = dict.userEntries().filter((e) => !q || e.tag.includes(q) || e.cn.includes(q)).map((e) => ({ ...e, user: true }));
     } else results = dict.search(q, { limit: 150, cat });
     status.textContent = mine ? `我的词条 ${results.length} 条` : q ? `显示前 ${results.length} 条` : `共 ${dict.count().toLocaleString()} 条，输入关键词搜索`;
+    const online =
+      q && !mine && danbooru.enabled()
+        ? h('div.db-search', {}, h('button.btn.ghost.small.db-search-btn', { type: 'button', onclick: () => searchOnline(q, online) }, icon('ri-global-line'), ` 在 Danbooru 搜「${q}」`), h('div.help', {}, '找角色、作品、画师时好用；中文、日文名也能搜。'))
+        : null;
+    if (online && lastOnline.q === q) showOnline(q, lastOnline.found, online);
     list.replaceChildren(
+      ...(online && !results.length ? [online] : []),
       ...results.map((r) =>
         h(
           'button.dict-row',
@@ -50,7 +57,43 @@ export function dictView() {
           h('span.dict-cat', {}, r.phrase ? '常用说法' : dict.CATEGORIES[r.cat]?.[1] || ''),
         ),
       ),
+      ...(online && results.length ? [online] : []),
     );
+  }
+
+  let lastOnline = { q: null, found: [] };
+  async function searchOnline(q, box) {
+    const btnEl = box.querySelector('.db-search-btn');
+    btnEl.disabled = true;
+    btnEl.lastChild.textContent = ' 正在查 Danbooru…';
+    try {
+      const found = await danbooru.search(q, 20);
+      lastOnline = { q, found };
+      showOnline(q, found, box);
+    } catch (e) {
+      btnEl.disabled = false;
+      btnEl.lastChild.textContent = ` 在 Danbooru 搜「${q}」`;
+      toast(e.message, 'error');
+    }
+  }
+
+  function showOnline(q, found, box) {
+    {
+      box.replaceChildren(
+        h('div.db-title', {}, icon('ri-global-line'), ` Danbooru：「${q}」找到 ${found.length} 个`),
+        ...(found.length
+          ? found.map((f) =>
+              h(
+                'button.dict-row.db-row',
+                { type: 'button', onclick: () => entryMenu({ tag: f.tag, cn: dict.translate(f.tag) || (/[\u4e00-\u9fff]/.test(f.matched) ? f.matched : /[\u4e00-\u9fff]/.test(q) ? q : ''), cat: danbooru.TO_DICT_CAT[f.category] ?? 0, online: true, user: false }) },
+                h('div.dict-main', {}, h('span.dict-tag', {}, f.tag)),
+                h('div.dict-cn', {}, [dict.translate(f.tag), f.matched].filter(Boolean).join(' · ') || '—'),
+                h('span.dict-cat', {}, `${danbooru.DB_CATEGORY[f.category] || '普通'} · ${danbooru.countText(f.count)}`),
+              ),
+            )
+          : [h('div.help', {}, 'Danbooru 上没找到。英文试试换个写法，或者用日文名。')]),
+      );
+    }
   }
 
   async function entryMenu(r) {
@@ -61,7 +104,8 @@ export function dictView() {
       ...state.draft.characters.map((c, i) => ({ value: 'char:' + i, label: `加入${c.name || '角色 ' + (i + 1)}`, icon: 'ri-user-line' })),
       { value: 'copy', label: '复制', icon: 'ri-file-copy-line' },
     ];
-    if (!r.phrase) options.push({ value: 'edit', label: '修改译文', icon: 'ri-translate-2' });
+    if (r.online && !dict.lookup(r.tag)) options.push({ value: 'save', label: '存进我的词典', icon: 'ri-bookmark-line', hint: r.cn ? `译文：${r.cn}` : '会请你填一个中文译文' });
+    else if (!r.phrase) options.push({ value: 'edit', label: '修改译文', icon: 'ri-translate-2' });
     if (r.user) options.push({ value: 'remove', label: '删除我的译文', icon: 'ri-delete-bin-line' });
     const v = await choose(`${tag}　${r.cn}`, options);
     const append = (text) => [String(text || '').trim().replace(/[,，]\s*$/, ''), tag].filter(Boolean).join(', ');
@@ -79,6 +123,12 @@ export function dictView() {
     } else if (v === 'copy') {
       await copyText(tag);
       toast('已复制');
+    } else if (v === 'save') {
+      const cn = await promptDialog(`「${tag}」的译文`, r.cn || '');
+      if (cn === null) return;
+      await dict.setUser(r.tag.replace(/ /g, '_'), cn.trim(), r.cat ?? 0);
+      toast('已存进我的词典');
+      render();
     } else if (v === 'edit') {
       const cn = await promptDialog(`「${tag}」的译文`, r.cn);
       if (cn === null) return;

@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS = {
   promptMode: 'chips',
   showTranslation: true,
   tagColors: true,
+  danbooru: true,
   nsfwBlur: false,
   nsfwMode: 'nsfw',
   nsfwWords: null,

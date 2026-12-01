@@ -2921,3 +2921,53 @@ html.has-bg .gen-bar {
   justify-content: center;
   margin-top: 6px;
 }
+
+/* Danbooru lookups */
+.chip.db-missing .chip-main {
+  text-decoration: underline wavy var(--warn);
+  text-underline-offset: 3px;
+}
+.chip.db-deprecated .chip-main {
+  text-decoration: line-through;
+  text-decoration-color: var(--warn);
+}
+.db-box {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.db-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.db-names .help {
+  margin: 8px 0 4px;
+}
+.db-name-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ac-tag.ac-db {
+  color: var(--accent);
+  font-weight: 600;
+}
+.ac-cat.db {
+  color: var(--accent);
+}
+.db-search {
+  margin: 12px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.db-title {
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+.db-search .dict-row {
+  width: 100%;
+}

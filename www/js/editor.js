@@ -5,7 +5,18 @@ import { CONTROL_GROUPS, matchControl, controlConflicts, suggestControls, isV5, 
 import * as dict from './dict.js';
 import { state, on, pools, promptModeOf, setPromptMode } from './store.js';
 import { MODELS } from './models.js';
+import * as danbooru from './danbooru.js';
 import { copyText, readClipboard } from './native.js';
+
+// NovelAI's own quality words and the like are not Danbooru tags
+const NAI_ONLY = /^(very )?aesthetic$|^masterpiece$|^(best|amazing|great|good|normal|bad|worst|low) quality$|^(very )?displeasing$|^no text$|^year \d{4}$|^\d{4}s \(style\)$|^location$|^(rating|source|score|artist|text):/i;
+const firstPart = (chip) => String(chip.text).split(/[,，]/)[0].trim().replace(/^[{[(]+|[}\])]+$/g, '');
+/** Tags the dictionary does not know (worth asking Danbooru about). */
+function unknownTag(chip) {
+  if (chip.kind !== 'tag' || matchControl(chip.text)) return false;
+  const t = firstPart(chip);
+  return !!t && !NAI_ONLY.test(t.replace(/_/g, ' ')) && !dict.lookup(t);
+}
 
 function translateChip(chip) {
   if (chip.kind === 'random') return '随机块';
@@ -16,7 +27,11 @@ function translateChip(chip) {
   if (chip.kind === 'text') return '文字';
   const parts = chip.text.split(/[,，]/).map((p) => p.trim().replace(/^[{[]+|[}\]]+$/g, '')).filter(Boolean);
   const tr = parts.map((p) => dict.translate(p) || '').filter(Boolean);
-  return tr.join('，');
+  if (tr.length) return tr.join('，');
+  // not in the dictionary: say what Danbooru knows about it
+  const info = chip.kind === 'tag' && parts.length === 1 ? danbooru.cached(parts[0]) : null;
+  if (info && !info.missing) return `${danbooru.DB_CATEGORY[info.category] || '普通'} · ${danbooru.countText(info.count)} 张`;
+  return '';
 }
 
 export function autocomplete(input, onPick, { limit = 8, extra = null } = {}) {
@@ -33,15 +48,36 @@ export function autocomplete(input, onPick, { limit = 8, extra = null } = {}) {
             onpointerdown: (e) => e.preventDefault(),
             onclick: () => pick(r),
           },
-          h('span.ac-tag', {}, r.tag.replace(/_/g, ' ')),
-          h('span.ac-cn', {}, r.cn),
-          h('span.ac-cat' + (r.v5 ? '.v5' : ''), {}, r.v5 ? 'V5' : r.user ? '我的' : r.phrase ? '常用' : dict.CATEGORIES[r.cat]?.[1] || ''),
+          r.dbsearch ? h('span.ac-tag.ac-db', {}, icon(r.loading ? 'ri-loader-4-line' : 'ri-global-line'), r.loading ? ' 正在查 Danbooru…' : ` 在 Danbooru 搜「${r.query}」`) : h('span.ac-tag', {}, r.tag.replace(/_/g, ' ')),
+          r.dbsearch ? null : h('span.ac-cn', {}, r.cn),
+          r.dbsearch ? null : h('span.ac-cat' + (r.v5 ? '.v5' : r.db ? '.db' : ''), {}, r.v5 ? 'V5' : r.db ? danbooru.DB_CATEGORY[r.dbcat] || 'Danbooru' : r.user ? '我的' : r.phrase ? '常用' : dict.CATEGORIES[r.cat]?.[1] || ''),
         ),
       ),
     );
     list.classList.toggle('show', items.length > 0);
   };
   const pick = (r) => {
+    if (r.dbsearch) {
+      if (r.loading) return;
+      r.loading = true;
+      render();
+      danbooru
+        .search(r.query, limit + 4)
+        .then((found) => {
+          items = found.length
+            ? found.map((f) => ({ tag: f.tag, cn: `${danbooru.countText(f.count)} 张${f.matched ? ` · ${f.matched}` : ''}`, db: true, dbcat: f.category }))
+            : [];
+          if (!found.length) toast('Danbooru 上没找到');
+          active = -1;
+          render();
+        })
+        .catch((e) => {
+          r.loading = false;
+          render();
+          toast(e.message, 'error');
+        });
+      return;
+    }
     items = [];
     render();
     onPick(r);
@@ -55,6 +91,7 @@ export function autocomplete(input, onPick, { limit = 8, extra = null } = {}) {
       const top = extra ? extra(seg) : [];
       const seen = new Set(top.map((r) => r.tag.toLowerCase()));
       items = [...top, ...dict.search(seg, { limit }).filter((r) => !seen.has(r.tag.replace(/_/g, ' ').toLowerCase()))].slice(0, limit);
+      if (danbooru.enabled() && seg.length >= 2) items.push({ dbsearch: true, query: seg, tag: '' });
     }
     active = -1;
     render();
@@ -255,6 +292,48 @@ export function promptEditor(opts) {
           ctl.nonstandard ? btn('改成官方写法', () => setText(ctl.item.tag), { iconName: 'ri-check-line', cls: 'ghost small' }) : null,
         )
       : null;
+    const dbBox = chip.kind === 'tag' && !ctl && danbooru.enabled() ? h('div.db-box') : null;
+    const drawDb = () => {
+      if (!dbBox) return;
+      const t = firstPart(chip);
+      const info = danbooru.cached(t);
+      const names = h('div.db-names');
+      dbBox.replaceChildren(
+        h('div.db-line', {}, icon('ri-global-line'), ' ', info ? danbooru.describe(info) : 'Danbooru：还没查过',
+          !info
+            ? btn('查一下', async () => {
+                try {
+                  await danbooru.lookupTags([t]);
+                  drawDb();
+                } catch (e) {
+                  toast(e.message, 'error');
+                }
+              }, { cls: 'ghost small' })
+            : info && !info.missing && [1, 3, 4].includes(info.category)
+              ? btn('看别名', async (e) => {
+                  e.currentTarget.disabled = true;
+                  try {
+                    const list = await danbooru.otherNames(t);
+                    names.replaceChildren(
+                      ...(list.length
+                        ? [h('div.help', {}, '点一个设为译文：'), h('div.db-name-list', {}, list.slice(0, 16).map((n) => h('button.mini', { type: 'button', onclick: async () => {
+                            await dict.setUser(t, n, danbooru.TO_DICT_CAT[info.category] ?? 0);
+                            tr.textContent = translateChip(chip) || n;
+                            toast(`已把「${n}」设为译文`);
+                            renderBody();
+                          } }, n)))]
+                        : [h('div.help', {}, 'Danbooru 的说明页里没有别名')]),
+                    );
+                  } catch (err) {
+                    toast(err.message, 'error');
+                  }
+                }, { cls: 'ghost small' })
+              : null,
+        ),
+        names,
+      );
+    };
+    drawDb();
     const content = h(
       'div.chip-editor',
       {},
@@ -262,6 +341,7 @@ export function promptEditor(opts) {
       dupe ? h('div.warn-line', {}, icon('ri-file-copy-2-line'), ` 和第 ${dupe.of + 1} 个「${chips[dupe.of].text}」重复${dupe.removable ? '' : '（权重不同）'}`) : null,
       input,
       tr,
+      dbBox,
       chip.kind === 'tag'
         ? h(
             'div.weight-box',
@@ -395,6 +475,17 @@ export function promptEditor(opts) {
         ),
       );
     }
+    if (danbooru.enabled()) {
+      const unknown = list.filter(unknownTag);
+      const notAsked = unknown.filter((c) => !danbooru.cached(firstPart(c)));
+      const missing = unknown.filter((c) => danbooru.cached(firstPart(c))?.missing);
+      const old = unknown.filter((c) => danbooru.cached(firstPart(c))?.deprecated);
+      if (notAsked.length)
+        out.push(h('div.pe-note.db-note', {}, icon('ri-global-line'), `${notAsked.length} 个 Tag 词典里没有`, h('button.pe-note-act', { type: 'button', onclick: () => lookupUnknown() }, '查 Danbooru')));
+      if (missing.length)
+        out.push(h('div.pe-note.warn', {}, icon('ri-question-line'), `Danbooru 上没有：${missing.slice(0, 3).map((c) => c.text).join('、')}${missing.length > 3 ? ` 等 ${missing.length} 个` : ''}（可能拼错了）`));
+      if (old.length) out.push(h('div.pe-note.warn', {}, icon('ri-history-line'), `已弃用：${old.slice(0, 3).map((c) => c.text).join('、')}`));
+    }
     const texts = list.map((c) => (c.kind === 'tag' ? c.text : ''));
     const clash = controlConflicts(texts);
     if (clash.size) for (const g of new Set(clash.values())) out.push(h('div.pe-note.warn', {}, icon('ri-error-warning-line'), `写了两档${g.label}，只留一个`));
@@ -495,8 +586,24 @@ export function promptEditor(opts) {
 
   function chipCategory(c) {
     if (c.kind !== 'tag' || matchControl(c.text)) return 0;
-    const first = String(c.text).split(/[,，]/)[0].trim().replace(/^[{[(]+|[}\])]+$/g, '');
-    return dict.lookup(first)?.cat || 0;
+    const first = firstPart(c);
+    const known = dict.lookup(first)?.cat;
+    if (known) return known;
+    const info = danbooru.cached(first);
+    return (info && danbooru.TO_DICT_CAT[info.category]) || 0;
+  }
+
+  async function lookupUnknown() {
+    const list = chips.filter((c) => unknownTag(c) && !danbooru.cached(firstPart(c))).map(firstPart);
+    if (!list.length) return;
+    toast(`正在查 Danbooru（${list.length} 个）…`);
+    try {
+      const found = await danbooru.lookupTags(list);
+      const missing = [...found.values()].filter((x) => x.missing).length;
+      toast(missing ? `查完了：${missing} 个在 Danbooru 上找不到，已标出来` : '查完了，这些 Tag 在 Danbooru 上都有');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
   }
 
   // ---------- picking several tags: move, copy or delete them together ----------
@@ -822,6 +929,9 @@ export function promptEditor(opts) {
       const dupe = dupes.get(i);
       if (dupe) cls += '.dupe' + (dupe.removable ? '' : '.dupe-w');
       if (ctl) cls += '.ctl' + (v5 ? '' : '.ctl-off') + (clash.has(i) ? '.ctl-clash' : '');
+      const dbInfo = unknownTag(chip) ? danbooru.cached(firstPart(chip)) : null;
+      if (dbInfo?.missing) cls += '.db-missing';
+      else if (dbInfo?.deprecated) cls += '.db-deprecated';
       else if (colors && chip.kind === 'tag') {
         const cat = chipCategory(chip);
         if (cat) cls += '.cat-' + cat;
@@ -912,10 +1022,13 @@ export function promptEditor(opts) {
   }
 
   // re-render only when something this box shows has changed
-  let seen = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}`;
+  let seen = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}|${state.settings.danbooru}`;
   const offs = [
+    on('danbooru', () => {
+      if (!rd && currentMode() === 'chips') renderBody();
+    }),
     on('settings', () => {
-      const now = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}`;
+      const now = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}|${state.settings.danbooru}`;
       if (now === seen) return;
       seen = now;
       localMode = null;

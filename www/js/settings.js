@@ -164,6 +164,7 @@ export function settingsView() {
         field('提示词默认显示', segmented([['chips', 'Tag'], ['text', '文本']], s.promptMode, (v) => saveSettings({ promptMode: v }), { small: true }), '每个提示词框右上角可以单独切换；改这里会让所有框恢复成默认。'),
         field('显示中文译文', toggle(s.showTranslation, (v) => saveSettings({ showTranslation: v }))),
         field('Tag 按分类着色', toggle(s.tagColors !== false, (v) => saveSettings({ tagColors: v })), '服装、动作、环境等各用一种颜色；框下面的分类点一下，只突出这一类。'),
+        field('联网查 Danbooru', toggle(s.danbooru !== false, (v) => saveSettings({ danbooru: v })), '词典里没有的 Tag 可以去 Danbooru 查是画师、角色还是作品，以及有多少张图；联想里也能联网搜（中文、日文名也行）。只发送 Tag 名字，不需要登录。'),
       ),
       blurCard(),
       dataCard(),

@@ -10,6 +10,7 @@ import { settingsView } from './settings.js';
 import { base64ToBytes } from './native.js';
 import { applyTheme } from './theme.js';
 import { scheduleMaintenance } from './storage.js';
+import * as danbooru from './danbooru.js';
 
 const TABS = [
   ['workbench', '工作台', 'ri-quill-pen-line', 'ri-quill-pen-fill'],
@@ -39,6 +40,7 @@ function goto(name) {
 async function boot() {
   try {
     await store.init();
+    await danbooru.ready().catch(() => {});
   } catch (e) {
     document.body.textContent = '无法打开本地数据库：' + e.message;
     return;
