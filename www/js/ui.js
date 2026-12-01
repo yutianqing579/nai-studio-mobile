@@ -240,16 +240,30 @@ export function scrollParent(el) {
 
 // ---------- toast ----------
 let toastTimer;
-export function toast(message, kind = '') {
+/** opts.action / opts.onAction add a button to the toast, e.g. 撤销. */
+export function toast(message, kind = '', { action, onAction } = {}) {
   let el = document.getElementById('toast');
   if (!el) {
     el = h('div', { id: 'toast' });
     document.body.append(el);
   }
-  el.className = 'show ' + kind;
-  el.textContent = message;
+  const hide = () => (el.className = '');
+  el.className = 'show ' + kind + (action ? ' has-act' : '');
+  if (action)
+    el.replaceChildren(
+      h('span', {}, message),
+      h('button.toast-act', {
+        type: 'button',
+        onclick: () => {
+          clearTimeout(toastTimer);
+          hide();
+          onAction?.();
+        },
+      }, action),
+    );
+  else el.textContent = message;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.className = ''), kind === 'error' ? 4200 : 2400);
+  toastTimer = setTimeout(hide, action ? 5000 : kind === 'error' ? 4200 : 2400);
 }
 
 // ---------- sheets ----------

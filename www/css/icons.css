@@ -23,6 +23,7 @@
 .ri-checkbox-blank-line:before{content:"\eb7f"}
 .ri-checkbox-circle-fill:before{content:"\eb80"}
 .ri-checkbox-fill:before{content:"\eb82"}
+.ri-checkbox-indeterminate-line:before{content:"\eb84"}
 .ri-checkbox-multiple-line:before{content:"\eb89"}
 .ri-clipboard-line:before{content:"\eb91"}
 .ri-close-line:before{content:"\eb99"}
@@ -92,6 +93,8 @@
 .ri-settings-4-line:before{content:"\f0e8"}
 .ri-share-forward-line:before{content:"\f0fd"}
 .ri-sketching:before{content:"\f35f"}
+.ri-skip-left-line:before{content:"\f363"}
+.ri-skip-right-line:before{content:"\f365"}
 .ri-sort-asc:before{content:"\f15f"}
 .ri-sort-desc:before{content:"\f160"}
 .ri-sparkling-2-fill:before{content:"\f36a"}

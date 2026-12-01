@@ -77,6 +77,9 @@ export function autocomplete(input, onPick, { limit = 8 } = {}) {
   return list;
 }
 
+// only one box can be picking tags at a time; this closes the one that is
+let closeOtherPicking = null;
+
 /**
  * opts: { title, get, set, allowRandom, extraTools, placeholder, badge,
  *         modeKey: which box this is ('base', 'negative', 'char:<id>', …); each box keeps its own text / tag display }
@@ -95,6 +98,7 @@ export function promptEditor(opts) {
 
   const currentMode = () => localMode || promptModeOf(opts.modeKey);
   function toggleMode() {
+    if (sel) exitSelect({ quiet: true });
     const next = currentMode() === 'chips' ? 'text' : 'chips';
     if (opts.modeKey) setPromptMode(opts.modeKey, next);
     else localMode = next;
@@ -120,18 +124,22 @@ export function promptEditor(opts) {
   }
 
   async function moreMenu() {
-    const options = [
+    const options = [];
+    if (currentMode() === 'chips' && chips.length) options.push({ value: 'select', label: '选择多个 Tag', hint: '一起移动、复制或删除', icon: 'ri-checkbox-multiple-line' });
+    options.push(
       { value: 'copy', label: '复制这一段', icon: 'ri-file-copy-line' },
       { value: 'paste', label: '粘贴到末尾', icon: 'ri-clipboard-line' },
       { value: 'replace', label: '用剪贴板替换', icon: 'ri-exchange-line' },
       { value: 'material', label: '插入素材片段', icon: 'ri-bookmark-3-line' },
       { value: 'save', label: '存为素材片段', icon: 'ri-bookmark-line' },
-    ];
+    );
     if (opts.allowRandom) options.push({ value: 'random', label: '插入随机块', icon: 'ri-dice-line' });
     options.push({ value: 'clear', label: '清空', icon: 'ri-delete-bin-line' });
     const v = await choose(opts.title, options);
     const text = opts.get();
-    if (v === 'copy') {
+    if (v === 'select') {
+      enterSelect();
+    } else if (v === 'copy') {
       await copyText(text);
       toast('已复制');
     } else if (v === 'paste' || v === 'replace') {
@@ -242,7 +250,7 @@ export function promptEditor(opts) {
         }, { iconName: 'ri-file-copy-line', cls: 'ghost small' }),
         btn('词典', () => editTranslation(chip.text), { iconName: 'ri-translate-2', cls: 'ghost small' }),
       ),
-      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置') : null,
+      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置；长按后原地松手可以多选') : null,
     );
     const s = sheet({
       title: '编辑 Tag',
@@ -306,16 +314,138 @@ export function promptEditor(opts) {
     });
   }
 
-  // ---------- long press a tag, then drag it to its new place ----------
+  // ---------- picking several tags: move, copy or delete them together ----------
+  let sel = null; // indexes of the picked tags, while picking
+  let selBar = null;
+  let selRelease = null;
+  const picked = () => [...sel].sort((a, b) => a - b);
+
+  function enterSelect(first = []) {
+    if (currentMode() !== 'chips' || sel) return;
+    if (closeOtherPicking) closeOtherPicking();
+    closeOtherPicking = exitSelect;
+    addInput?.blur();
+    sel = new Set(first);
+    root.classList.add('selecting');
+    // in a page the bar takes the generate bar's place; in an overlay (局部重绘, a sheet) it floats at the bottom of it
+    const host = root.closest('.view');
+    selBar = h('div.sel-bar.tag-sel-bar.show' + (host ? '' : '.fixed'));
+    (host || root.closest('.inpaint-layer, .sheet-layer') || document.body).append(selBar);
+    host?.classList.add('tag-selecting');
+    selRelease = pushBack(() => exitSelect());
+    renderBody();
+  }
+
+  function exitSelect({ quiet = false } = {}) {
+    if (!sel) return;
+    sel = null;
+    if (closeOtherPicking === exitSelect) closeOtherPicking = null;
+    selBar.parentElement?.classList.remove('tag-selecting');
+    selBar.remove();
+    selBar = null;
+    selRelease();
+    selRelease = null;
+    root.classList.remove('selecting');
+    if (!quiet) renderBody();
+  }
+
+  function renderSelBar() {
+    if (!selBar) return;
+    const n = sel.size;
+    const all = n > 0 && n === chips.length;
+    const act = (iconName, label, fn, { danger = false, always = false } = {}) =>
+      h('button.sel-act' + (danger ? '.danger' : ''), { type: 'button', title: label, disabled: !always && !n, onclick: fn }, icon(iconName), h('span', {}, label));
+    selBar.replaceChildren(
+      iconBtn('ri-close-line', () => exitSelect(), { title: '退出多选' }),
+      h('span.sel-count', {}, `已选 ${n}`),
+      h('div.spacer'),
+      act(all ? 'ri-checkbox-indeterminate-line' : 'ri-checkbox-multiple-line', all ? '全不选' : '全选', toggleAll, { always: true }),
+      act('ri-skip-left-line', '最前', () => moveGroup('front')),
+      act('ri-skip-right-line', '最后', () => moveGroup('end')),
+      act('ri-file-copy-line', '复制', copyPicked),
+      act('ri-delete-bin-line', '删除', deletePicked, { danger: true }),
+    );
+  }
+
+  function paintPicks() {
+    body.querySelectorAll(':scope > .chips > .chip').forEach((c) => c.classList.toggle('picked', !!sel?.has(Number(c.dataset.i))));
+    renderSelBar();
+  }
+
+  function togglePick(i) {
+    if (sel.has(i)) sel.delete(i);
+    else sel.add(i);
+    paintPicks();
+  }
+
+  function toggleAll() {
+    sel = sel.size === chips.length ? new Set() : new Set(chips.map((_, k) => k));
+    paintPicks();
+  }
+
+  /** Commits a new order (old indexes) and keeps the same tags picked. */
+  function commitOrder(order) {
+    if (sel) sel = new Set(order.map((v, k) => (sel.has(v) ? k : -1)).filter((k) => k >= 0));
+    commit(order.map((k) => chips[k]));
+  }
+
+  function moveGroup(where) {
+    const g = picked();
+    if (!g.length) return;
+    const rest = chips.map((_, k) => k).filter((k) => !sel.has(k));
+    const order = where === 'front' ? [...g, ...rest] : [...rest, ...g];
+    if (order.every((v, k) => v === k)) return toast(where === 'front' ? '已经在最前面了' : '已经在最后面了');
+    commitOrder(order);
+  }
+
+  async function copyPicked() {
+    const g = picked();
+    if (!g.length) return;
+    await copyText(chipsToString(g.map((k) => chips[k])));
+    toast(`已复制 ${g.length} 个 Tag`);
+  }
+
+  function deletePicked() {
+    const g = picked();
+    if (!g.length) return;
+    const before = opts.get();
+    const next = chips.filter((_, k) => !sel.has(k));
+    exitSelect({ quiet: true });
+    commit(next);
+    const after = opts.get();
+    toast(`已删除 ${g.length} 个 Tag`, '', {
+      action: '撤销',
+      onAction: () => {
+        if (opts.get() !== after) return toast('这段提示词已经改过，没法撤销了');
+        opts.set(before);
+        refresh();
+      },
+    });
+  }
+
+  // ---------- long press a tag, then drag it (and the other picked tags) to a new place ----------
   const LIFT = 22; // the picked-up tag floats a little above the finger so it stays visible
   let rd = null;
 
   function startReorder(el, p, lp) {
     const wrap = el.parentElement;
-    if (rd || !wrap || wrap.querySelectorAll(':scope > .chip').length < 2) return false;
+    if (rd || !wrap) return false;
+    const i = Number(el.dataset.i);
+    if (sel && !sel.has(i)) {
+      sel.add(i);
+      paintPicks();
+    }
+    const group = sel ? picked() : [i];
+    if (group.length >= chips.length) {
+      // nothing else to move around: a long press just starts picking
+      if (!sel) enterSelect([i]);
+      return false;
+    }
     const r = el.getBoundingClientRect();
+    if (group.length > 1) el.append(h('span.chip-count', {}, String(group.length)));
     const ghost = el.cloneNode(true);
     ghost.classList.add('chip-ghost');
+    if (group.length > 1) ghost.classList.add('stack');
     ghost.style.width = r.width + 'px';
     document.body.append(ghost);
     el.classList.add('chip-placeholder');
@@ -334,7 +464,15 @@ export function promptEditor(opts) {
       lockUntil: 0,
       raf: 0,
       release: pushBack(() => lp.cancel()),
+      i,
+      group,
+      sx: p.x,
+      sy: p.y,
+      moved: false,
     };
+    // the other picked tags fold into the one being carried
+    if (group.length > 1)
+      flip(() => wrap.querySelectorAll(':scope > .chip').forEach((c) => c !== el && sel.has(Number(c.dataset.i)) && c.classList.add('chip-gone')));
     drawGhost();
     rd.raf = requestAnimationFrame(autoScroll);
     return true;
@@ -348,6 +486,7 @@ export function promptEditor(opts) {
     if (!rd) return;
     rd.x = x;
     rd.y = y;
+    if (!rd.moved && Math.hypot(x - rd.sx, y - rd.sy) > 12) rd.moved = true;
     drawGhost();
     placeHolder();
   }
@@ -362,7 +501,12 @@ export function promptEditor(opts) {
     const box = (c) => ({ l: c.offsetLeft, t: c.offsetTop, r: c.offsetLeft + c.offsetWidth, b: c.offsetTop + c.offsetHeight });
     const pb = box(el);
     if (cx >= pb.l && cx <= pb.r && cy >= pb.t && cy <= pb.b) return;
-    const others = [...wrap.querySelectorAll(':scope > .chip')].filter((c) => c !== el);
+    const others = [...wrap.querySelectorAll(':scope > .chip')].filter((c) => c !== el && !c.classList.contains('chip-gone'));
+    const nextShown = (n) => {
+      let x = n.nextElementSibling;
+      while (x && x.classList.contains('chip-gone')) x = x.nextElementSibling;
+      return x;
+    };
     let best = null;
     let bestD = Infinity;
     let after = false;
@@ -380,9 +524,9 @@ export function promptEditor(opts) {
       }
     }
     if (!best) return;
-    let ref = after ? best.nextElementSibling : best;
+    let ref = after ? nextShown(best) : best;
     if (cy > lowest + 4) ref = addWrap; // below every tag: to the end
-    if (ref === el || el.nextElementSibling === ref) return;
+    if (ref === el || nextShown(el) === ref) return;
     flip(() => wrap.insertBefore(el, ref));
     rd.lockUntil = performance.now() + 60;
   }
@@ -393,6 +537,7 @@ export function promptEditor(opts) {
     const before = new Map(els.map((c) => [c, c.getBoundingClientRect()]));
     mutate();
     for (const c of els) {
+      if (c.classList.contains('chip-gone')) continue;
       const a = before.get(c);
       const b = c.getBoundingClientRect();
       const dx = a.left - b.left;
@@ -428,22 +573,29 @@ export function promptEditor(opts) {
 
   function endReorder(dropped) {
     if (!rd) return;
-    const { el, wrap, ghost } = rd;
+    const { el, wrap, ghost, group, moved, i } = rd;
     cancelAnimationFrame(rd.raf);
     ghost.remove();
     rd.release();
     rd = null;
     el.classList.remove('chip-placeholder');
     root.classList.remove('reordering');
-    const order = [...wrap.querySelectorAll(':scope > .chip')].map((c) => Number(c.dataset.i));
+    // held, then let go without moving: start picking with this tag
+    if (dropped && !moved) return sel ? renderBody() : enterSelect([i]);
+    const order = [];
+    for (const c of wrap.querySelectorAll(':scope > .chip')) {
+      if (c === el) order.push(...group);
+      else if (!c.classList.contains('chip-gone')) order.push(Number(c.dataset.i));
+    }
     if (!dropped || !el.isConnected || order.length !== chips.length || order.every((v, k) => v === k)) return renderBody();
-    commit(order.map((k) => chips[k]));
+    commitOrder(order);
   }
 
   function renderBody() {
     if (rd) return endReorder(false);
     renderHead();
     if (currentMode() === 'text') {
+      if (sel) exitSelect({ quiet: true });
       const ta = h('textarea.input.pe-text', { value: opts.get(), rows: 4, placeholder: opts.placeholder || '' });
       const grow = () => {
         ta.style.height = 'auto';
@@ -472,8 +624,9 @@ export function promptEditor(opts) {
       const cls =
         chip.kind === 'random' ? '.random' : chip.kind === 'text' ? '.textblock' : chip.weight > 1.001 ? '.up' : chip.weight < 0.999 ? '.down' : '';
       const el = h(
-        'button.chip' + cls,
-        { type: 'button', onclick: () => chipSheet(i), 'data-i': String(i) },
+        'button.chip' + cls + (sel?.has(i) ? '.picked' : ''),
+        { type: 'button', onclick: () => (sel ? togglePick(i) : chipSheet(i)), 'data-i': String(i) },
+        sel ? icon('ri-checkbox-circle-fill', 'chip-check') : null,
         chip.kind === 'random' ? icon('ri-dice-line') : null,
         h('span.chip-main', {}, chip.text),
         chip.kind === 'tag' && Math.abs(chip.weight - 1) > 0.001 ? h('span.chip-w', {}, fmtWeight(chip.weight)) : null,
@@ -487,6 +640,10 @@ export function promptEditor(opts) {
       wrap.insertBefore(el, addWrap);
     });
     addInput.placeholder = chips.length ? '添加…' : opts.placeholder || '输入英文 Tag 或中文搜索';
+    if (sel) {
+      sel = new Set([...sel].filter((k) => k < chips.length));
+      renderSelBar();
+    }
   }
 
   let addWrap = null;
@@ -532,7 +689,9 @@ export function promptEditor(opts) {
   }
 
   function refresh() {
-    chips = parseChips(opts.get());
+    const next = parseChips(opts.get());
+    if (sel && chipsToString(next) !== chipsToString(chips)) exitSelect({ quiet: true }); // changed elsewhere
+    chips = next;
     renderBody();
   }
 
@@ -550,6 +709,10 @@ export function promptEditor(opts) {
   root.append(head, body);
   renderBody();
   root.refresh = refresh;
-  root.dispose = () => offs.forEach((f) => f());
+  root.dispose = () => {
+    offs.forEach((f) => f());
+    if (rd) endReorder(false);
+    exitSelect({ quiet: true });
+  };
   return root;
 }
