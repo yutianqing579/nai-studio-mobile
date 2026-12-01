@@ -7,13 +7,13 @@ import { copyTextChunks } from './png.js';
 
 export const MAX_SOURCE_AREA = 16 * 1024 * 1024;
 
-function makeCanvas(w, h) {
+export function makeCanvas(w, h) {
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   return c;
 }
-const pngBytes = (c) =>
+export const pngBytes = (c) =>
   new Promise((resolve, reject) =>
     c.toBlob(async (b) => (b ? resolve(new Uint8Array(await b.arrayBuffer())) : reject(new ApiError('图片太大，手机内存不够'))), 'image/png'),
   );
@@ -89,10 +89,11 @@ export function planInpaint(image, mask) {
  * Builds the infill request.
  * source: ImageBitmap of the original; mask: canvas painted by the user (any resolution, same aspect).
  */
-export async function buildInpaint(draft, helpers, { source, mask, strength = 1, dryRun = false } = {}) {
+export async function buildInpaint(draft, helpers, { source, mask, strength = 1, dryRun = false, plan = null, transformCenter = null } = {}) {
   if (!Number.isFinite(strength) || strength < 0.01 || strength > 1) throw new ApiError('重绘强度无效');
   const image = { width: source.width, height: source.height };
-  const { rect, size, k } = planInpaint(image, mask);
+  // plan: a region chosen by the caller (扩图) instead of the one around the painted mask
+  const { rect, size, k } = plan || planInpaint(image, mask);
   const d = structuredClone(draft);
   d.base = null;
   d.vibes = [];
@@ -111,10 +112,14 @@ export async function buildInpaint(draft, helpers, { source, mask, strength = 1,
   // character positions are relative to the whole picture; move them into the repainted region
   for (const key of ['v4_prompt', 'v4_negative_prompt'])
     for (const ch of p[key]?.caption?.char_captions || [])
-      ch.centers = ch.centers.map((c) => ({
-        x: Math.max(0, Math.min(1, (c.x * image.width - rect.x) / rect.width)),
-        y: Math.max(0, Math.min(1, (c.y * image.height - rect.y) / rect.height)),
-      }));
+      ch.centers = ch.centers.map((c) =>
+        transformCenter
+          ? transformCenter(c, rect)
+          : {
+              x: Math.max(0, Math.min(1, (c.x * image.width - rect.x) / rect.width)),
+              y: Math.max(0, Math.min(1, (c.y * image.height - rect.y) / rect.height)),
+            },
+      );
   if (!dryRun) {
     const crop = makeCanvas(size.width, size.height);
     const ctx = crop.getContext('2d');

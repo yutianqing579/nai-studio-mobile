@@ -112,7 +112,7 @@ export async function usage() {
 }
 
 // ---------- removing what nothing uses ----------
-function referencedKeys() {
+export function referencedKeys() {
   const keys = new Set();
   const add = (d) => {
     if (!d) return;
@@ -122,6 +122,7 @@ function referencedKeys() {
   };
   add(state.draft);
   for (const img of state.images) add(img.draft); // trashed images too: they can be restored
+  for (const m of state.materials) if (m.kind === 'vibe' && m.imageKey) keys.add(m.imageKey); // Vibe library pictures
   for (const job of state.queue) add(job.draft);
   return keys;
 }

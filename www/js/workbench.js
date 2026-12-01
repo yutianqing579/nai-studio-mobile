@@ -1,5 +1,5 @@
 // Workbench: the draft, references, parameters and generating.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, segmented, toggle, slider, field, debounce } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, segmented, toggle, slider, field, debounce, longPress } from './ui.js';
 import { promptEditor } from './editor.js';
 import * as store from './store.js';
 import { state, setDraft, replaceDraft, on, emit } from './store.js';
@@ -8,10 +8,15 @@ import {
   PRECISE_KINDS, keepsOutfit,
 } from './models.js';
 import { pickFiles } from './native.js';
-import { readPngDeep, metaToDraft } from './png.js';
+import { readPngDeep, metaToDraft, toPngBytes, isPngBytes } from './png.js';
 import { TIER_NAMES } from './nai.js';
 import { openDetail, pickFromLibrary } from './library.js';
 import { openInpaint } from './inpaint.js';
+import { openOutpaint } from './outpaint.js';
+import { openEnhance } from './enhance.js';
+import { shouldBlur, revealOne } from './nsfw.js';
+import { vibeEntries, vibeEntry, pickVibe, refFor, saveRefToLibrary, embeddedVibeRefs, imageVibeRefs } from './vibes.js';
+import { fixedInfo } from './vibefile.js';
 import { openAssistant } from './assist.js';
 import { savePackDialog } from './packs.js';
 
@@ -110,7 +115,7 @@ export function workbenchView({ goto }) {
   }
 
   async function readImage() {
-    const [file] = await pickFiles({ accept: 'image/png' });
+    const [file] = await pickFiles({ accept: 'image/png,image/webp,image/*' });
     if (!file) return;
     await loadImageFile(file);
   }
@@ -131,9 +136,10 @@ export function workbenchView({ goto }) {
     stageUrl = url;
     stage.replaceChildren(
       h(
-        'button.stage-img',
-        { type: 'button', onclick: () => openDetail(id), style: { aspectRatio: `${rec.width} / ${rec.height}` } },
+        'button.stage-img' + (shouldBlur(rec) ? '.blurred' : ''),
+        { type: 'button', onclick: () => (shouldBlur(rec) ? revealOne(rec.id) : openDetail(id)), style: { aspectRatio: `${rec.width} / ${rec.height}` } },
         h('img', { src: url, alt: '' }),
+        shouldBlur(rec) ? h('div.blur-cover', {}, icon('ri-eye-off-line'), h('span', {}, '点一下显示')) : null,
       ),
       h(
         'div.stage-meta',
@@ -149,6 +155,16 @@ export function workbenchView({ goto }) {
             }, { title: '用这张的 Seed' })
           : null,
         iconBtn('ri-brush-line', () => openInpaint(rec), { title: '局部重绘' }),
+        iconBtn('ri-magic-line', async () => {
+          const v = await choose('修图', [
+            { value: 'enhance', label: '增强', icon: 'ri-sparkling-line', hint: '用这张图的提示词再细化一遍，可同时放大' },
+            { value: 'outpaint', label: '扩图', icon: 'ri-expand-diagonal-line', hint: '把画布往外拉，新区域由 AI 画出来' },
+            { value: 'more', label: '放大、导演工具…', icon: 'ri-more-line', hint: '在大图里打开全部操作' },
+          ]);
+          if (v === 'enhance') openEnhance(rec);
+          else if (v === 'outpaint') openOutpaint(rec);
+          else if (v === 'more') openDetail(id);
+        }, { title: '增强与扩图' }),
         iconBtn('ri-fullscreen-line', () => openDetail(id), { title: '查看' }),
       ),
     );
@@ -158,8 +174,9 @@ export function workbenchView({ goto }) {
     const d = await store.imageToDraft(rec);
     if (!d) return toast('这张图没有生成信息');
     if (!(await confirmDialog('用这张图的提示词和参数替换当前草稿？', { ok: '替换' }))) return;
+    if (!rec.draft && !d.vibes?.length) d.vibes = await imageVibeRefs(rec, d.model);
     replaceDraft({ ...d, seed: rec.seed ?? d.seed, seedLocked: false });
-    toast('已载入');
+    toast(d.vibes?.length && !rec.draft ? `已载入，也带上了图里的 ${d.vibes.length} 个 Vibe` : '已载入');
   }
 
   // ---------- queue ----------
@@ -168,36 +185,123 @@ export function workbenchView({ goto }) {
     const q = store.queueSummary();
     const lastFail = [...state.queue].reverse().find((j) => j.status === 'failed' && !j.dismissed);
     clearInterval(tick);
-    if (!q.active && !lastFail) {
-      queueBar.replaceChildren();
-      queueBar.className = 'queue-bar';
-      return;
-    }
-    if (q.active) {
-      const draw = () => {
-        const run = state.queue.find((j) => j.status === 'running');
-        const secs = run ? Math.round((Date.now() - run.startedAt) / 1000) : 0;
-        const label = run?.op ? `正在${run.label}` : `正在生成`;
-        queueBar.replaceChildren(
-          h('div.spinner'),
-          h('div.queue-text', {}, `${label} · 还剩 ${q.active} 张`, run ? h('span.muted', {}, ` · ${secs}s`) : null),
-          btn('停止', () => store.cancelQueued(), { cls: 'ghost small' }),
-        );
-      };
-      queueBar.className = 'queue-bar active';
-      draw();
-      tick = setInterval(draw, 1000);
-    } else {
+    genBtn.querySelector('span').textContent = q.paused ? '加入队列' : '生成';
+    genBtn.classList.toggle('paused', q.paused);
+    const open = () => openQueue();
+    const text = (...kids) => h('button.queue-text', { type: 'button', onclick: open }, ...kids);
+    if (q.active || q.held) {
+      const run = state.queue.find((j) => j.status === 'running');
+      const label = run?.op ? `正在${run.label}` : run ? (q.paused ? '生成完这张就暂停' : '正在生成') : q.paused ? '队列已暂停' : '暂缓中';
+      const left = q.waiting + (run && !run.op ? 1 : 0);
+      // only the seconds change every tick; the buttons stay put so a tap never lands on a replaced one
+      const secs = h('span.muted');
+      const drawSecs = () => (secs.textContent = run ? ` · ${Math.round((Date.now() - run.startedAt) / 1000)}s` : '');
+      queueBar.replaceChildren(
+        run ? h('div.spinner') : icon(q.paused ? 'ri-pause-circle-line' : 'ri-time-line'),
+        text(label, left ? ` · 还剩 ${left} 张` : '', q.held ? h('span.muted', {}, ` · 暂缓 ${q.held}`) : null, secs),
+        q.paused
+          ? btn('继续', () => store.resumeQueue(), { cls: 'primary small' })
+          : q.waiting
+            ? btn('暂停', () => store.pauseQueue(), { cls: 'ghost small' })
+            : null,
+        run || q.waiting ? btn('停止', stopAll, { cls: 'ghost small' }) : null,
+      );
+      queueBar.className = 'queue-bar active' + (q.paused ? ' paused' : '');
+      drawSecs();
+      if (run) tick = setInterval(drawSecs, 1000);
+    } else if (lastFail) {
       queueBar.className = 'queue-bar error';
       queueBar.replaceChildren(
         icon('ri-error-warning-line'),
-        h('div.queue-text', {}, lastFail.error || '生成失败'),
+        text(lastFail.error || '生成失败'),
+        lastFail.draft ? btn('重试', () => store.retryJob(lastFail), { cls: 'ghost small' }) : null,
         iconBtn('ri-close-line', () => {
           lastFail.dismissed = true;
           renderQueue();
         }),
       );
+    } else {
+      queueBar.replaceChildren();
+      queueBar.className = 'queue-bar';
     }
+  }
+
+  function stopAll() {
+    const undo = store.cancelQueued();
+    toast('已停止，排着的都取消了', '', { action: '撤销', onAction: undo });
+  }
+
+  /** The queue, batch by batch: reorder, recount, hold, remove. */
+  function openQueue() {
+    const head = h('div.queue-head');
+    const list = h('div.queue-list');
+    const draw = () => {
+      const q = store.queueSummary();
+      const batches = store.queueBatches();
+      head.replaceChildren(
+        h('div.queue-status', {}, q.paused ? '已暂停' : q.running ? '生成中' : batches.length ? '排队中' : '队列是空的', q.waiting || q.held ? h('span.muted', {}, ` · 待生成 ${q.waiting} 张${q.held ? `，暂缓 ${q.held} 张` : ''}`) : null),
+        h('div.spacer'),
+        q.paused ? btn('继续', () => store.resumeQueue(), { cls: 'primary small', iconName: 'ri-play-fill' }) : q.waiting ? btn('暂停', () => store.pauseQueue(), { cls: 'ghost small', iconName: 'ri-pause-fill' }) : null,
+      );
+      const waitingIds = batches.filter((b) => b.queued || b.held).map((b) => b.id);
+      const rows = batches.map((b) => {
+        const caps = MODELS[b.draft.model];
+        const left = b.queued + b.held;
+        const pos = waitingIds.indexOf(b.id);
+        const state_ = b.running ? '生成中' : b.held && !b.queued ? '暂缓' : `第 ${pos + 1} 份`;
+        const preview = (b.draft.prompt || b.draft.characters?.map((c) => c.prompt).join(' | ') || '（没有提示词）').slice(0, 90);
+        return h(
+          'div.queue-item' + (b.running ? '.running' : '') + (b.held && !b.queued ? '.held' : ''),
+          { 'data-batch': b.id },
+          h('div.queue-item-top', {}, h('span.queue-badge', {}, state_), h('span.queue-meta', {}, `${caps?.name || b.draft.model} · ${b.draft.width}×${b.draft.height}${b.done ? ` · 已出 ${b.done} 张` : ''}`)),
+          h('div.queue-prompt', {}, preview),
+          h(
+            'div.queue-controls',
+            {},
+            h('div.counter.small', {},
+              iconBtn('ri-subtract-line', () => store.setBatchCount(b.id, left - 1), { title: '少一张' }),
+              h('span.count-value', {}, String(left)),
+              iconBtn('ri-add-line', () => store.setBatchCount(b.id, left + 1), { title: '多一张' }),
+            ),
+            h('span.muted.queue-unit', {}, b.running ? '张排着' : '张'),
+            h('div.spacer'),
+            b.running ? btn('跳过这张', () => store.skipCurrent(), { cls: 'ghost small' }) : null,
+            !b.running ? iconBtn('ri-arrow-up-line', () => store.moveBatch(b.id, -1), { title: '往前' }) : null,
+            !b.running ? iconBtn('ri-arrow-down-line', () => store.moveBatch(b.id, 1), { title: '往后' }) : null,
+            left ? iconBtn(b.held && !b.queued ? 'ri-play-line' : 'ri-pause-line', () => store.holdBatch(b.id, !(b.held && !b.queued)), { title: b.held && !b.queued ? '恢复' : '暂缓' }) : null,
+            left
+              ? iconBtn('ri-delete-bin-line', () => {
+                  const undo = store.removeBatch(b.id);
+                  toast(`已移除 ${left} 张`, '', { action: '撤销', onAction: undo });
+                }, { title: '移除' })
+              : null,
+          ),
+        );
+      });
+      const fails = state.queue.filter((j) => j.status === 'failed' && !j.dismissed && j.draft).slice(-3);
+      list.replaceChildren(
+        ...(rows.length ? rows : [h('div.help', {}, '没有排着的图。长按「生成」可以选「加入队列，先不开始」，先排好几份再一起生成。')]),
+        ...(fails.length
+          ? [
+              h('div.queue-fails-title', {}, '最近失败'),
+              ...fails.map((j) =>
+                h('div.queue-fail', {}, icon('ri-error-warning-line'), h('span', {}, j.error || '生成失败'), btn('重试', () => store.retryJob(j), { cls: 'ghost small' })),
+              ),
+            ]
+          : []),
+      );
+    };
+    const off = on('queue', draw);
+    draw();
+    sheet({
+      title: '生成队列',
+      content: h('div.queue-sheet', {}, head, list),
+      onClose: () => off(),
+      actions: [
+        { label: '全部停止', cls: 'danger ghost', onClick: () => stopAll() },
+        { label: '好', cls: 'primary' },
+      ],
+    });
   }
 
   // ---------- recent strip ----------
@@ -210,7 +314,7 @@ export function workbenchView({ goto }) {
     const items = await Promise.all(
       recent.map(async (r) =>
         h(
-          'button.strip-item' + (r.id === state.stageId ? '.active' : ''),
+          'button.strip-item' + (r.id === state.stageId ? '.active' : '') + (shouldBlur(r) ? '.blurred' : ''),
           { type: 'button', onclick: () => store.setStage(r.id) },
           h('img', { src: await store.thumbUrl(r.id), alt: '', loading: 'lazy' }),
         ),
@@ -230,6 +334,8 @@ export function workbenchView({ goto }) {
     const base = promptEditor({
       title: '提示词',
       modeKey: 'base',
+      model: () => state.draft.model,
+      controls: 'button',
       get: () => state.draft.prompt,
       set: (v) => setDraft({ prompt: v }, { silent: true }),
       allowRandom: true,
@@ -239,6 +345,7 @@ export function workbenchView({ goto }) {
     const neg = promptEditor({
       title: '负面提示词',
       modeKey: 'negative',
+      model: () => state.draft.model,
       badge: d.uc !== 'None' || medium ? `+ ${UC_LABEL[medium ? 'Heavy' : d.uc]}预设` : null,
       get: () => state.draft.negative,
       set: (v) => setDraft({ negative: v }, { silent: true }),
@@ -272,6 +379,8 @@ export function workbenchView({ goto }) {
       const ed = promptEditor({
         title: c.name || `角色 ${i + 1}`,
         modeKey: `char:${c.id || i}`,
+        model: () => state.draft.model,
+        controls: true,
         get: () => state.draft.characters[i]?.prompt || '',
         set: (v) => {
           state.draft.characters[i].prompt = v;
@@ -289,6 +398,7 @@ export function workbenchView({ goto }) {
       const negEd = promptEditor({
         title: '负面',
         modeKey: `charneg:${c.id || i}`,
+        model: () => state.draft.model,
         get: () => state.draft.characters[i]?.negative || '',
         set: (v) => {
           state.draft.characters[i].negative = v;
@@ -450,12 +560,14 @@ export function workbenchView({ goto }) {
 
   function refRow(kind, ref, onEdit, onRemove) {
     const img = h('img', { alt: '' });
-    store.thumbUrl(ref.key).then((u) => (img.src = u));
+    const entry = ref.vibe ? vibeEntry(ref.vibe) : null;
+    if (ref.key) store.thumbUrl(ref.key).then((u) => (img.src = u));
+    else if (entry?.thumb) img.src = entry.thumb;
     const desc =
       kind === '底图'
         ? `强度 ${ref.strength} · 噪声 ${ref.noise}`
         : kind === 'Vibe'
-          ? `强度 ${ref.strength} · 信息提取 ${ref.info}`
+          ? `${entry ? `${entry.name} · ` : ref.vibe ? '（已从 Vibe 库删除）· ' : ''}强度 ${ref.strength} · 信息提取 ${ref.info}`
           : preciseDesc(ref);
     return h(
       'div.ref-row',
@@ -484,6 +596,23 @@ export function workbenchView({ goto }) {
   }
 
   async function addReference(kind, presetBlob) {
+    if (kind === 'vibe' && !presetBlob && vibeEntries().length) {
+      const v = await choose('添加 Vibe', [
+        { value: 'lib', label: '从 Vibe 库选', icon: 'ri-contrast-drop-2-line', hint: '已经编码过的不再扣编码费' },
+        { value: 'image', label: '用一张图', icon: 'ri-image-line', hint: '第一次生成前要编码（2 Anlas）' },
+      ]);
+      if (!v) return;
+      if (v === 'lib') {
+        const entry = await pickVibe();
+        if (!entry) return;
+        const d = state.draft;
+        if (d.vibes.some((r) => r.vibe === entry.id)) return toast('已经加过这个 Vibe 了');
+        d.vibes.push(refFor(entry, d.model));
+        store.saveMaterial({ ...entry, uses: (entry.uses || 0) + 1 });
+        setDraft({});
+        return;
+      }
+    }
     const blob = presetBlob || (await sourceBlob({ base: '选择底图', vibe: '选择 Vibe 参考图', precise: '选择精确参考图' }[kind]));
     if (!blob) return;
     const ref = await store.storeReference(blob);
@@ -522,13 +651,26 @@ export function workbenchView({ goto }) {
   }
   function editVibe(i) {
     const v = { ...state.draft.vibes[i] };
+    const entry = v.vibe ? vibeEntry(v.vibe) : null;
+    const fixed = entry ? fixedInfo(entry, state.draft.model) : null;
     sheet({
-      title: 'Vibe 设置',
+      title: entry ? `Vibe · ${entry.name}` : 'Vibe 设置',
       content: h(
         'div',
         {},
         slider({ label: '参考强度', min: 0, max: 1, step: 0.01, value: v.strength, onChange: (x) => (v.strength = x) }),
-        slider({ label: '信息提取', min: 0.01, max: 1, step: 0.01, value: v.info, onChange: (x) => (v.info = x), help: '改了信息提取需要重新编码（2 Anlas）' }),
+        fixed != null
+          ? h('div.field', {}, h('div.field-row', {}, h('label', {}, '信息提取'), h('span', {}, String(fixed))), h('div.help', {}, '这个 Vibe 只带编码、没有原图，信息提取固定为编码时的值。'))
+          : slider({ label: '信息提取', min: 0.01, max: 1, step: 0.01, value: v.info, onChange: (x) => (v.info = x), help: entry ? 'Vibe 库里没有这个值的编码时会重新编码一次（2 Anlas），之后存进库里' : '改了信息提取需要重新编码（2 Anlas）' }),
+        !v.vibe && v.key
+          ? btn('存进 Vibe 库', async () => {
+              const added = await saveRefToLibrary(v);
+              if (added) {
+                state.draft.vibes[i] = { ...state.draft.vibes[i], vibe: added.id };
+                setDraft({});
+              }
+            }, { iconName: 'ri-inbox-archive-line', cls: 'ghost small' })
+          : null,
       ),
       actions: [{ label: '完成', cls: 'primary', onClick: () => {
         state.draft.vibes[i] = v;
@@ -664,7 +806,20 @@ export function workbenchView({ goto }) {
   let count = 1;
   const estimateEl = h('div.estimate');
   const countEl = h('span.count-value', {}, '1');
-  const genBtn = h('button.btn.primary.gen-btn', { type: 'button', onclick: generate }, icon('ri-sparkling-2-fill'), h('span', {}, '生成'));
+  const genBtn = h('button.btn.primary.gen-btn', { type: 'button', onclick: () => generate() }, icon('ri-sparkling-2-fill'), h('span', {}, '生成'));
+  // long press: queue without starting, to line up several batches first
+  longPress(genBtn, {
+    onLong: async () => {
+      const paused = state.queuePaused;
+      const v = await choose('生成', [
+        { value: 'now', label: paused ? '加入队列并继续生成' : '立即生成', icon: 'ri-sparkling-2-fill' },
+        { value: 'later', label: '加入队列，先不开始', hint: '先排好几份，再在队列里点「继续」', icon: 'ri-time-line' },
+        { value: 'queue', label: '查看队列', icon: 'ri-list-check-2' },
+      ]);
+      if (v === 'queue') openQueue();
+      else if (v) generate({ start: v === 'now' });
+    },
+  });
   genBar.append(
     h('div.counter', {},
       iconBtn('ri-subtract-line', () => setCount(count - 1)),
@@ -695,7 +850,7 @@ export function workbenchView({ goto }) {
     }
   }, 250);
 
-  async function generate() {
+  async function generate({ start } = {}) {
     const s = state.settings;
     if (s.connection === 'official' && !s.token) {
       toast('先在「设置」里填写 NovelAI 持久令牌', 'error');
@@ -739,8 +894,10 @@ export function workbenchView({ goto }) {
       return toast(err.message, 'error');
     }
     const seed = d.seedLocked && Number.isFinite(d.seed) ? d.seed : null;
-    store.enqueue(d, count, seed);
-    toast(count > 1 ? `已加入队列：${count} 张` : '开始生成');
+    store.enqueue(d, count, seed, { start: start !== false });
+    if (start === true && state.queuePaused) store.resumeQueue();
+    if (state.queuePaused) toast(`已加入队列：${count} 张（暂停中，点「继续」开始）`);
+    else toast(count > 1 || store.queueSummary().waiting > count ? `已加入队列：${count} 张` : '开始生成');
     el.querySelector('.scroll').scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -772,6 +929,18 @@ export function workbenchView({ goto }) {
     if (state.stageId && !store.imageById(state.stageId)) renderStage();
   });
   on('queue', renderQueue);
+  on('blur', () => {
+    renderStage();
+    renderStrip();
+  });
+  let blurSeen = `${state.settings.nsfwBlur}|${state.settings.nsfwMode}|${(state.settings.nsfwWords || []).join()}`;
+  on('settings', () => {
+    const now = `${state.settings.nsfwBlur}|${state.settings.nsfwMode}|${(state.settings.nsfwWords || []).join()}`;
+    if (now === blurSeen) return;
+    blurSeen = now;
+    renderStage();
+    renderStrip();
+  });
   on('job-error', ({ error }) => toast(error.message, 'error'));
   on('materials', () => {});
 
@@ -793,6 +962,8 @@ export async function loadImageFile(file) {
 }
 
 export async function loadImageBytes(bytes, name = '') {
+  // a WebP (or other format) is redrawn as PNG with its alpha intact, so hidden NovelAI info survives
+  if (!isPngBytes(bytes)) bytes = await toPngBytes(bytes);
   const info = await readPngDeep(bytes);
   const draft = info && metaToDraft(info);
   if (!draft) {
@@ -806,13 +977,15 @@ export async function loadImageBytes(bytes, name = '') {
   ]);
   if (!v) return;
   if (v === 'save' || v === 'both') {
-    const rec = await store.addImage(bytes, { source: 'import', name: name.replace(/\.png$/i, '') });
+    const rec = await store.addImage(bytes, { source: 'import', name: name.replace(/\.(png|webp|jpe?g)$/i, '') });
     if (v === 'save') toast('已存进图库');
     store.setStage(rec.id);
   }
   if (v === 'load' || v === 'both') {
+    const vibes = await embeddedVibeRefs(info.comment, draft.model).catch(() => []);
+    if (vibes.length) draft.vibes = vibes;
     replaceDraft({ ...draft, seedLocked: false });
     emit('navigate', 'workbench');
-    toast('已载入工作台');
+    toast(vibes.length ? `已载入工作台，也带上了图里的 ${vibes.length} 个 Vibe（已存进 Vibe 库）` : '已载入工作台');
   }
 }

@@ -309,3 +309,24 @@ export function insertChunks(png, chunks) {
   out.set(png.subarray(at), at + chunks.length);
   return out;
 }
+
+// ---------- other picture formats ----------
+export const isPngBytes = (b) => b?.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+export const isWebpBytes = (b) =>
+  b?.length > 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
+
+/**
+ * Any picture (PNG, WebP, JPEG…) as PNG bytes. Other formats are redrawn with their alpha channel left
+ * exactly as it was, so the generation info NovelAI hides in a WebP's alpha can still be read.
+ */
+export async function toPngBytes(bytes) {
+  if (isPngBytes(bytes)) return bytes;
+  const bmp = await createImageBitmap(new Blob([bytes]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+  const c = document.createElement('canvas');
+  c.width = bmp.width;
+  c.height = bmp.height;
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+  if (!blob) throw new Error('图片太大，手机内存不够');
+  return new Uint8Array(await blob.arrayBuffer());
+}

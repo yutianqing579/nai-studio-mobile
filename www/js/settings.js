@@ -9,6 +9,8 @@ import { TIER_NAMES, relayEndpoints } from './nai.js';
 import { saveLargeFile, pickFiles, openUrl, appVersion, isNative } from './native.js';
 import { Zip, ZipPassThrough, Unzip, UnzipInflate, UnzipPassThrough, strToU8, strFromU8 } from '../lib/fflate.js';
 import { makeThumb } from './nai.js';
+import { DEFAULT_NSFW_TAGS, nsfwWords, normalizeNsfwWord } from './nsfw.js';
+import { referencedKeys } from './storage.js';
 import { listModels, chat, aiEndpoint } from './assist.js';
 import { usage as storageUsage, maintain, formatBytes } from './storage.js';
 
@@ -22,6 +24,55 @@ export function settingsView() {
   const el = h('div.view.settings');
   const body = h('div.settings-body');
   el.append(h('header.topbar', {}, h('div.topbar-title', {}, '设置')), h('div.scroll', {}, body, h('div.bottom-space')));
+
+  function blurCard() {
+    const s = state.settings;
+    const words = nsfwWords();
+    return h(
+      'section.card.blur-card',
+      {},
+      h('div.card-title', {}, icon('ri-eye-off-line'), '敏感图片'),
+      field(
+        '模糊敏感图片',
+        toggle(!!s.nsfwBlur, async (v) => {
+          await saveSettings({ nsfwBlur: v });
+          render();
+        }),
+        '只影响显示；保存、分享、备份的都是原图。开着时，图库顶部的眼睛按钮可以暂时全部显示。',
+      ),
+      s.nsfwBlur
+        ? field('模糊哪些', segmented([['nsfw', '只模糊 NSFW'], ['all', '全部模糊']], s.nsfwMode || 'nsfw', async (v) => {
+            await saveSettings({ nsfwMode: v });
+            render();
+          }, { small: true }), s.nsfwMode === 'all' ? '所有图片都模糊，点一下才显示。' : '提示词里有敏感词的图会模糊；判断错了可以在大图的「更多」里改。')
+        : null,
+      s.nsfwBlur && s.nsfwMode !== 'all'
+        ? field('敏感词', btn(`编辑（${words.length} 个${s.nsfwWords ? '，改过' : ''}）`, () => editWords(), { cls: 'ghost small' }))
+        : null,
+    );
+  }
+
+  function editWords() {
+    const ta = h('textarea.input', { rows: 8, value: nsfwWords().join(', ') });
+    sheet({
+      title: '敏感词',
+      content: h('div', {}, h('p.help', {}, '用逗号或换行分开。提示词里出现任何一个（大小写、下划线、括号都不影响）就算敏感图；权重是负数的不算。'), ta),
+      actions: [
+        { label: '恢复默认', cls: 'ghost', onClick: async () => {
+          await saveSettings({ nsfwWords: null });
+          render();
+          toast('已恢复默认敏感词');
+        } },
+        { label: '保存', cls: 'primary', onClick: async () => {
+          const list = [...new Set(ta.value.split(/[,，\n]/).map((w) => w.trim()).filter((w) => normalizeNsfwWord(w)))];
+          const same = list.join('|') === DEFAULT_NSFW_TAGS.join('|');
+          await saveSettings({ nsfwWords: same ? null : list });
+          render();
+          toast(`已保存 ${list.length} 个敏感词`);
+        } },
+      ],
+    });
+  }
 
   function render() {
     const s = state.settings;
@@ -112,7 +163,9 @@ export function settingsView() {
         themeSection(render),
         field('提示词默认显示', segmented([['chips', 'Tag'], ['text', '文本']], s.promptMode, (v) => saveSettings({ promptMode: v }), { small: true }), '每个提示词框右上角可以单独切换；改这里会让所有框恢复成默认。'),
         field('显示中文译文', toggle(s.showTranslation, (v) => saveSettings({ showTranslation: v }))),
+        field('Tag 按分类着色', toggle(s.tagColors !== false, (v) => saveSettings({ tagColors: v })), '服装、动作、环境等各用一种颜色；框下面的分类点一下，只突出这一类。'),
       ),
+      blurCard(),
       dataCard(),
       h(
         'section.card',
@@ -508,6 +561,13 @@ async function exportBackup() {
       while (out.length) yield out.shift();
       if (failed) throw failed;
     }
+    // reference pictures (底图 / Vibe / 精确参考, Vibe library) that drafts and materials point to
+    for (const key of referencedKeys()) {
+      const row = await db.get('blobs', key);
+      if (row?.png) add(`refs/${key}`, new Uint8Array(await row.png.arrayBuffer()));
+      while (out.length) yield out.shift();
+      if (failed) throw failed;
+    }
     zip.end();
     while (out.length) yield out.shift();
     if (failed) throw failed;
@@ -527,6 +587,7 @@ async function importBackup() {
   if (!file) return;
   toast('正在读取备份…');
   const pngs = new Map();
+  const refs = new Map();
   let manifestText = null;
   try {
     await new Promise(async (resolve, reject) => {
@@ -539,7 +600,7 @@ async function importBackup() {
         if (ended && pendingFiles === 0) resolve();
       };
       unzip.onfile = (f) => {
-        if (f.name !== 'manifest.json' && !/^images\/[\w-]+\.png$/.test(f.name)) return;
+        if (f.name !== 'manifest.json' && !/^images\/[\w-]+\.png$/.test(f.name) && !/^refs\/ref_[\w-]+$/.test(f.name)) return;
         pendingFiles++;
         const parts = [];
         f.ondata = (err, data, final) => {
@@ -552,7 +613,11 @@ async function importBackup() {
               pendingFiles--;
               maybeDone();
             });
-            else {
+            else if (f.name.startsWith('refs/')) {
+              refs.set(f.name.slice(5), blob);
+              pendingFiles--;
+              maybeDone();
+            } else {
               pngs.set(f.name.slice(7, -4), blob);
               pendingFiles--;
               maybeDone();
@@ -597,6 +662,11 @@ async function importBackup() {
     await db.saveImage(r, png, thumb);
     n++;
     if (n % 20 === 0) toast(`已恢复 ${n} / ${toAdd.length}`);
+  }
+  for (const [key, blob] of refs) {
+    if ((await db.get('blobs', key))?.png) continue;
+    const { thumb } = await makeThumb(blob, 320);
+    await db.put('blobs', { id: key, png: blob, thumb });
   }
   for (const c of m.collections || []) if (!state.collections.some((x) => x.id === c.id)) await db.put('collections', c);
   for (const mat of m.materials || []) if (!state.materials.some((x) => x.id === mat.id)) await db.put('materials', mat);

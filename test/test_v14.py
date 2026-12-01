@@ -339,7 +339,7 @@ def run(page):
     im = Image.open(io.BytesIO(raw))
     check('saved file is a PNG carrying the info', im.format == 'PNG' and json.loads(im.info['Comment']) == stored[0][1])
     page.click('.detail-actions >> text=修图')
-    page.click('.choice >> text=放大')
+    page.click('.choice >> text="放大"')
     page.click('.sheet-actions >> text=放大')
     for _ in range(40):
         if any(r['url'].endswith('/ai/upscale') for r in requests):

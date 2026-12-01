@@ -1,19 +1,25 @@
 // Prompt editor: tags as chips with Chinese translations, or plain text.
 import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack } from './ui.js';
-import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken } from './prompt.js';
+import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken, findDuplicates, removeDuplicates } from './prompt.js';
+import { CONTROL_GROUPS, matchControl, controlConflicts, suggestControls, isV5, normControl } from './v5controls.js';
 import * as dict from './dict.js';
 import { state, on, pools, promptModeOf, setPromptMode } from './store.js';
+import { MODELS } from './models.js';
 import { copyText, readClipboard } from './native.js';
 
 function translateChip(chip) {
   if (chip.kind === 'random') return '随机块';
+  if (chip.kind === 'tag') {
+    const ctl = matchControl(chip.text);
+    if (ctl) return ctl.name;
+  }
   if (chip.kind === 'text') return '文字';
   const parts = chip.text.split(/[,，]/).map((p) => p.trim().replace(/^[{[]+|[}\]]+$/g, '')).filter(Boolean);
   const tr = parts.map((p) => dict.translate(p) || '').filter(Boolean);
   return tr.join('，');
 }
 
-export function autocomplete(input, onPick, { limit = 8 } = {}) {
+export function autocomplete(input, onPick, { limit = 8, extra = null } = {}) {
   const list = h('div.ac-list');
   let items = [];
   let active = -1;
@@ -29,7 +35,7 @@ export function autocomplete(input, onPick, { limit = 8 } = {}) {
           },
           h('span.ac-tag', {}, r.tag.replace(/_/g, ' ')),
           h('span.ac-cn', {}, r.cn),
-          h('span.ac-cat', {}, r.user ? '我的' : r.phrase ? '常用' : dict.CATEGORIES[r.cat]?.[1] || ''),
+          h('span.ac-cat' + (r.v5 ? '.v5' : ''), {}, r.v5 ? 'V5' : r.user ? '我的' : r.phrase ? '常用' : dict.CATEGORIES[r.cat]?.[1] || ''),
         ),
       ),
     );
@@ -46,7 +52,9 @@ export function autocomplete(input, onPick, { limit = 8 } = {}) {
     if (!seg || seg.length < 1 || !dict.isReady() || /::|__/.test(seg)) {
       items = [];
     } else {
-      items = dict.search(seg, { limit });
+      const top = extra ? extra(seg) : [];
+      const seen = new Set(top.map((r) => r.tag.toLowerCase()));
+      items = [...top, ...dict.search(seg, { limit }).filter((r) => !seen.has(r.tag.replace(/_/g, ' ').toLowerCase()))].slice(0, limit);
     }
     active = -1;
     render();
@@ -82,7 +90,8 @@ let closeOtherPicking = null;
 
 /**
  * opts: { title, get, set, allowRandom, extraTools, placeholder, badge,
- *         modeKey: which box this is ('base', 'negative', 'char:<id>', …); each box keeps its own text / tag display }
+ *         modeKey: which box this is ('base', 'negative', 'char:<id>', …); each box keeps its own text / tag display,
+ *         model: () => the model id (for V5 control tags), controls: offer the V5 control-tag picker in this box }
  */
 export function promptEditor(opts) {
   const root = h('div.prompt-editor');
@@ -115,6 +124,7 @@ export function promptEditor(opts) {
         'div.pe-tools',
         {},
         opts.extraTools ? opts.extraTools() : null,
+        opts.controls === 'button' && isV5(opts.model?.()) ? h('button.pos-btn.v5-btn', { type: 'button', onclick: () => controlSheet(), title: 'V5 控制词' }, 'V5') : null,
         iconBtn(mode === 'chips' ? 'ri-text' : 'ri-price-tag-3-line', toggleMode, {
           title: mode === 'chips' ? '切换为文本' : '切换为 Tag',
         }),
@@ -126,6 +136,9 @@ export function promptEditor(opts) {
   async function moreMenu() {
     const options = [];
     if (currentMode() === 'chips' && chips.length) options.push({ value: 'select', label: '选择多个 Tag', hint: '一起移动、复制或删除', icon: 'ri-checkbox-multiple-line' });
+    const dupes = [...findDuplicates(parseChips(opts.get())).values()].filter((x) => x.removable).length;
+    if (dupes) options.push({ value: 'dedupe', label: `去掉重复的 Tag（${dupes} 个）`, icon: 'ri-filter-off-line' });
+    if (opts.controls) options.push({ value: 'controls', label: 'V5 控制词…', hint: '复杂度、透明背景、年代感、视觉小说素材', icon: 'ri-equalizer-line' });
     options.push(
       { value: 'copy', label: '复制这一段', icon: 'ri-file-copy-line' },
       { value: 'paste', label: '粘贴到末尾', icon: 'ri-clipboard-line' },
@@ -139,6 +152,10 @@ export function promptEditor(opts) {
     const text = opts.get();
     if (v === 'select') {
       enterSelect();
+    } else if (v === 'dedupe') {
+      dedupe();
+    } else if (v === 'controls') {
+      controlSheet();
     } else if (v === 'copy') {
       await copyText(text);
       toast('已复制');
@@ -211,9 +228,38 @@ export function promptEditor(opts) {
     };
     const tr = h('div.chip-tr', {}, translateChip(chip) || '没有找到译文');
     input.addEventListener('input', () => (tr.textContent = translateChip(makeChip(input.value)) || '没有找到译文'));
+    const ctl = chip.kind === 'tag' ? matchControl(chip.text) : null;
+    const dupe = findDuplicates(chips).get(index);
+    const setText = (t) => {
+      input.value = t;
+      input.dispatchEvent(new Event('input'));
+    };
+    const ctlBox = ctl
+      ? h(
+          'div.ctl-box',
+          {},
+          h('div.ctl-head', {}, h('span.chip-v5', {}, 'V5'), `控制词 · ${ctl.name}`),
+          h('div.help', {}, ctl.item.help + (isV5(opts.model?.()) ? '' : '。当前模型不是 V5，这个词不会起作用。')),
+          ctl.group.exclusive
+            ? h(
+                'div.quick-weights',
+                {},
+                ctl.group.items.map((it) =>
+                  h('button.mini' + (normControl(it.tag) === normControl(input.value) ? '.on' : ''), { type: 'button', onclick: (e) => {
+                    setText(it.tag);
+                    e.currentTarget.parentElement.querySelectorAll('.mini').forEach((b) => b.classList.toggle('on', b === e.currentTarget));
+                  } }, it.short),
+                ),
+              )
+            : null,
+          ctl.nonstandard ? btn('改成官方写法', () => setText(ctl.item.tag), { iconName: 'ri-check-line', cls: 'ghost small' }) : null,
+        )
+      : null;
     const content = h(
       'div.chip-editor',
       {},
+      ctlBox,
+      dupe ? h('div.warn-line', {}, icon('ri-file-copy-2-line'), ` 和第 ${dupe.of + 1} 个「${chips[dupe.of].text}」重复${dupe.removable ? '' : '（权重不同）'}`) : null,
       input,
       tr,
       chip.kind === 'tag'
@@ -312,6 +358,145 @@ export function promptEditor(opts) {
         { label: '好', cls: 'primary' },
       ],
     });
+  }
+
+  // ---------- duplicates ----------
+  function dedupe() {
+    const before = opts.get();
+    const r = removeDuplicates(parseChips(before));
+    if (!r.removed) return toast(r.kept ? `${r.kept} 个重复的 Tag 权重不同，没有去掉` : '没有重复的 Tag');
+    if (sel) exitSelect({ quiet: true });
+    opts.set(chipsToString(r.chips));
+    refresh();
+    const after = opts.get();
+    toast(`去掉了 ${r.removed} 个重复的 Tag${r.kept ? `，${r.kept} 个权重不同的留着` : ''}`, '', {
+      action: '撤销',
+      onAction: () => {
+        if (opts.get() !== after) return toast('这段提示词已经改过，没法撤销了');
+        opts.set(before);
+        refresh();
+      },
+    });
+  }
+
+  /** Small notes under the box: duplicates, V5 control-tag problems, and the category legend. */
+  function notesFor(list, { legend = false } = {}) {
+    const out = [];
+    const d = findDuplicates(list);
+    if (d.size) {
+      const removable = [...d.values()].filter((x) => x.removable).length;
+      out.push(
+        h(
+          'div.pe-note.dupe-note',
+          {},
+          icon('ri-file-copy-2-line'),
+          `有 ${d.size} 个重复的 Tag${removable < d.size ? `（${d.size - removable} 个权重不同）` : ''}`,
+          removable ? h('button.pe-note-act', { type: 'button', onclick: () => dedupe() }, '去掉重复的') : null,
+        ),
+      );
+    }
+    const texts = list.map((c) => (c.kind === 'tag' ? c.text : ''));
+    const clash = controlConflicts(texts);
+    if (clash.size) for (const g of new Set(clash.values())) out.push(h('div.pe-note.warn', {}, icon('ri-error-warning-line'), `写了两档${g.label}，只留一个`));
+    const model = opts.model?.();
+    if (model && !isV5(model) && texts.some((t) => matchControl(t)))
+      out.push(h('div.pe-note.warn', {}, icon('ri-information-line'), `V5 控制词只对 V5 有效，${MODELS[model]?.name || '当前模型'}会当普通 Tag`));
+    if (legend && state.settings.tagColors !== false) {
+      const counts = new Map();
+      for (const c of list) {
+        const cat = chipCategory(c);
+        if (cat) counts.set(cat, (counts.get(cat) || 0) + 1);
+      }
+      if (counts.size)
+        out.push(
+          h(
+            'div.cat-legend',
+            {},
+            [...counts.entries()]
+              .sort((a, b) => a[0] - b[0])
+              .map(([cat, n]) =>
+                h(
+                  'button.cat-pill.cat-' + cat + (root.dataset.hl === String(cat) ? '.on' : ''),
+                  {
+                    type: 'button',
+                    onclick: () => {
+                      if (root.dataset.hl === String(cat)) delete root.dataset.hl;
+                      else root.dataset.hl = String(cat);
+                      root.querySelectorAll('.cat-pill').forEach((b) => b.classList.toggle('on', b.classList.contains('cat-' + root.dataset.hl)));
+                    },
+                  },
+                  h('i.cat-dot'),
+                  `${dict.CATEGORIES[cat]?.[1] || ''} ${n}`,
+                ),
+              ),
+          ),
+        );
+    }
+    return out.length ? h('div.pe-notes', {}, out) : null;
+  }
+
+  // ---------- V5 control tags ----------
+  function controlSheet() {
+    const list = h('div.ctl-groups');
+    const help = h('div.help.ctl-help', {}, '点一下加上，再点一下去掉。复杂度和年代感只能选一档，点别的直接替换。');
+    const has = (tag) => parseChips(opts.get()).some((c) => c.kind === 'tag' && normControl(c.text) === normControl(tag));
+    const draw = () =>
+      list.replaceChildren(
+        ...CONTROL_GROUPS.map((g) =>
+          h(
+            'div.ctl-group',
+            {},
+            h('div.ctl-label', {}, g.label, g.exclusive ? h('span.muted', {}, ' · 选一档') : null),
+            h(
+              'div.ctl-opts',
+              {},
+              g.items.map((it) =>
+                h(
+                  'button.ctl-opt' + (has(it.tag) ? '.on' : ''),
+                  {
+                    type: 'button',
+                    title: it.help,
+                    onclick: () => {
+                      toggleControl(g, it);
+                      help.textContent = `${it.tag}：${it.help}`;
+                      draw();
+                    },
+                  },
+                  h('span', {}, it.short),
+                  h('small', {}, it.tag),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    function toggleControl(g, it) {
+      if (currentMode() === 'text') chips = parseChips(opts.get());
+      const mine = (c) => c.kind === 'tag' && normControl(c.text) === normControl(it.tag);
+      if (chips.some(mine)) return commit(chips.filter((c) => !mine(c)));
+      const sameGroup = (c) => c.kind === 'tag' && g.exclusive && matchControl(c.text)?.group === g;
+      const at = chips.findIndex(sameGroup);
+      const next = chips.filter((c) => !sameGroup(c));
+      // a replaced level keeps its place; new ones go to the end (where complexity usually sits)
+      if (at >= 0) next.splice(Math.min(at, next.length), 0, makeChip(it.tag));
+      else {
+        const textAt = next.findIndex((c) => c.kind === 'text');
+        next.splice(textAt >= 0 ? textAt : next.length, 0, makeChip(it.tag));
+      }
+      commit(next);
+    }
+    draw();
+    sheet({
+      title: 'V5 控制词',
+      content: h('div', {}, isV5(opts.model?.()) ? null : h('div.warn-line', {}, icon('ri-information-line'), ' 当前模型不是 V5，这些词不会起作用。'), list, help),
+      actions: [{ label: '完成', cls: 'primary' }],
+    });
+  }
+
+  function chipCategory(c) {
+    if (c.kind !== 'tag' || matchControl(c.text)) return 0;
+    const first = String(c.text).split(/[,，]/)[0].trim().replace(/^[{[(]+|[}\])]+$/g, '');
+    return dict.lookup(first)?.cat || 0;
   }
 
   // ---------- picking several tags: move, copy or delete them together ----------
@@ -601,16 +786,26 @@ export function promptEditor(opts) {
         ta.style.height = 'auto';
         ta.style.height = Math.min(window.innerHeight * 0.6, ta.scrollHeight + 2) + 'px';
       };
+      const notesBox = h('div.pe-notes-wrap');
+      const drawNotes = () => notesBox.replaceChildren(notesFor(chips) || '');
+      let notesTimer;
       ta.addEventListener('input', () => {
         opts.set(ta.value);
         chips = parseChips(ta.value);
         grow();
+        clearTimeout(notesTimer);
+        notesTimer = setTimeout(drawNotes, 300);
       });
-      body.replaceChildren(ta);
+      drawNotes();
+      body.replaceChildren(ta, notesBox);
       requestAnimationFrame(grow);
       return;
     }
     const showTr = state.settings.showTranslation;
+    const colors = state.settings.tagColors !== false;
+    const dupes = findDuplicates(chips);
+    const clash = controlConflicts(chips.map((c) => (c.kind === 'tag' ? c.text : '')));
+    const v5 = isV5(opts.model?.());
     const addWrap = ensureAdd();
     let wrap = body.querySelector(':scope > .chips');
     if (!wrap) {
@@ -620,15 +815,28 @@ export function promptEditor(opts) {
     for (const old of [...wrap.children]) if (old !== addWrap) old.remove();
     if (addWrap.parentNode !== wrap) wrap.append(addWrap);
     chips.forEach((chip, i) => {
-      const tr = showTr ? translateChip(chip) : '';
-      const cls =
+      const ctl = chip.kind === 'tag' ? matchControl(chip.text) : null;
+      const tr = showTr || ctl ? translateChip(chip) : '';
+      let cls =
         chip.kind === 'random' ? '.random' : chip.kind === 'text' ? '.textblock' : chip.weight > 1.001 ? '.up' : chip.weight < 0.999 ? '.down' : '';
+      const dupe = dupes.get(i);
+      if (dupe) cls += '.dupe' + (dupe.removable ? '' : '.dupe-w');
+      if (ctl) cls += '.ctl' + (v5 ? '' : '.ctl-off') + (clash.has(i) ? '.ctl-clash' : '');
+      else if (colors && chip.kind === 'tag') {
+        const cat = chipCategory(chip);
+        if (cat) cls += '.cat-' + cat;
+      }
       const el = h(
         'button.chip' + cls + (sel?.has(i) ? '.picked' : ''),
-        { type: 'button', onclick: () => (sel ? togglePick(i) : chipSheet(i)), 'data-i': String(i) },
+        {
+          type: 'button',
+          onclick: () => (sel ? togglePick(i) : chipSheet(i)),
+          'data-i': String(i),
+          title: dupe ? `和第 ${dupe.of + 1} 个重复` : ctl ? `V5 控制词：${ctl.name}` : '',
+        },
         sel ? icon('ri-checkbox-circle-fill', 'chip-check') : null,
         chip.kind === 'random' ? icon('ri-dice-line') : null,
-        h('span.chip-main', {}, chip.text),
+        h('span.chip-main', {}, ctl ? h('span.chip-v5', {}, 'V5') : null, chip.text),
         chip.kind === 'tag' && Math.abs(chip.weight - 1) > 0.001 ? h('span.chip-w', {}, fmtWeight(chip.weight)) : null,
         tr ? h('span.chip-sub', {}, tr) : null,
       );
@@ -640,6 +848,10 @@ export function promptEditor(opts) {
       wrap.insertBefore(el, addWrap);
     });
     addInput.placeholder = chips.length ? '添加…' : opts.placeholder || '输入英文 Tag 或中文搜索';
+    body.querySelector(':scope > .pe-notes')?.remove();
+    if (root.dataset.hl && !chips.some((c) => String(chipCategory(c)) === root.dataset.hl)) delete root.dataset.hl;
+    const notes = notesFor(chips, { legend: colors && chips.length >= 3 });
+    if (notes) body.append(notes);
     if (sel) {
       sel = new Set([...sel].filter((k) => k < chips.length));
       renderSelBar();
@@ -664,10 +876,14 @@ export function promptEditor(opts) {
       if (!parts.length) return;
       commit([...chips, ...parts]);
     };
-    const list = autocomplete(add, (r) => {
-      const before = add.value.split(/[,，]/).slice(0, -1).join(', ');
-      addText([before, r.tag.replace(/_/g, ' ')].filter(Boolean).join(', '));
-    });
+    const list = autocomplete(
+      add,
+      (r) => {
+        const before = add.value.split(/[,，]/).slice(0, -1).join(', ');
+        addText([before, r.tag.replace(/_/g, ' ')].filter(Boolean).join(', '));
+      },
+      { extra: (seg) => (isV5(opts.model?.()) ? suggestControls(seg, 3) : []) },
+    );
     add.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.defaultPrevented) {
         e.preventDefault();
@@ -696,10 +912,10 @@ export function promptEditor(opts) {
   }
 
   // re-render only when something this box shows has changed
-  let seen = `${state.settings.promptMode}|${state.settings.showTranslation}`;
+  let seen = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}`;
   const offs = [
     on('settings', () => {
-      const now = `${state.settings.promptMode}|${state.settings.showTranslation}`;
+      const now = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}`;
       if (now === seen) return;
       seen = now;
       localMode = null;

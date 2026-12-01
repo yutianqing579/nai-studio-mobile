@@ -5,6 +5,7 @@ import * as store from './store.js';
 import { state, on, setDraft, emit } from './store.js';
 import { randomToken } from './prompt.js';
 import { MODELS } from './models.js';
+import { vibeEntries, vibeRow, importVibeFiles, entryMenu, useEntryInWorkbench } from './vibes.js';
 
 export function materialsView() {
   const el = h('div.view.materials');
@@ -12,20 +13,55 @@ export function materialsView() {
   const list = h('div.mat-list');
   const segWrap = h('div.seg-wrap');
   el.append(
-    h('header.topbar', {}, h('div.topbar-title', {}, '素材'), h('div.spacer'), iconBtn('ri-add-line', () => (tab === 'pack' ? savePackDialog(state.draft) : edit(null)), { title: '新建' })),
+    h('header.topbar', {}, h('div.topbar-title', {}, '素材'), h('div.spacer'), iconBtn('ri-add-line', () => (tab === 'pack' ? savePackDialog(state.draft) : tab === 'vibe' ? importVibeFiles() : edit(null)), { title: '新建' })),
     segWrap,
     h('div.scroll', {}, list, h('div.bottom-space')),
   );
   const dropBar = h('div.drop-bar');
   el.append(dropBar);
   segWrap.append(
-    segmented([['snippet', '片段'], ['character', '角色'], ['pack', '组合'], ['pool', '随机池']], tab, (v) => {
+    segmented([['snippet', '片段'], ['character', '角色'], ['pack', '组合'], ['pool', '随机池'], ['vibe', 'Vibe']], tab, (v) => {
       tab = v;
       render();
     }),
   );
 
+  function renderVibes() {
+    const items = vibeEntries();
+    const importBtn = btn('导入 Vibe 文件或图片', () => importVibeFiles(), { iconName: 'ri-upload-2-line', cls: 'ghost' });
+    if (!items.length) {
+      list.replaceChildren(
+        h(
+          'div.empty',
+          {},
+          icon('ri-contrast-drop-2-line'),
+          h('div', {}, 'Vibe 库是空的'),
+          h('div.help', {}, '导入 NovelAI 导出的 .naiv4vibe（或 bundle）文件，或者一张参考图。已经编码过的 Vibe 再用不扣编码费。工作台的 Vibe 也能在设置里「存进 Vibe 库」。'),
+          importBtn,
+        ),
+      );
+      return;
+    }
+    list.replaceChildren(
+      h('div.lib-status', {}, `${items.length} 个 Vibe · 点一项可以用在工作台、导出或删除`),
+      ...items.map((e) =>
+        vibeRow(e, () =>
+          entryMenu(e, {
+            useInWorkbench: (entry) => {
+              if (useEntryInWorkbench(entry)) {
+                toast('已加到工作台的 Vibe');
+                emit('navigate', 'workbench');
+              }
+            },
+          }),
+        ),
+      ),
+      h('div.vibe-import', {}, importBtn),
+    );
+  }
+
   function render() {
+    if (tab === 'vibe') return renderVibes();
     const items = state.materials.filter((m) => m.kind === tab).sort((a, b) => (b.uses || 0) - (a.uses || 0) || b.createdAt - a.createdAt);
     if (!items.length) {
       list.replaceChildren(

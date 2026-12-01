@@ -281,6 +281,8 @@ export async function openInpaint(rec, onResult) {
       modelLine.textContent = `用 ${caps.name}${medium ? ' · Medium' : ''} 的重绘模型；负面提示词和参数沿用${from === 'image' ? '这张图' : '工作台'}的，参考图不参与重绘。`;
       const main = promptEditor({
         title: '提示词',
+        model: () => d.model,
+        controls: true,
         get: () => d.prompt,
         set: (v) => {
           d.prompt = v;
@@ -293,6 +295,7 @@ export async function openInpaint(rec, onResult) {
       const chars = d.characters.map((c, i) => {
         const ed = promptEditor({
           title: c.name || `角色 ${i + 1}`,
+          model: () => d.model,
           get: () => d.characters[i].prompt,
           set: (v) => (d.characters[i].prompt = v),
           allowRandom: true,

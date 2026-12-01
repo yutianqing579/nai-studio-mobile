@@ -1,4 +1,5 @@
 // App state: settings, the workbench draft, the image library and the generation queue.
+import { MODEL_KEY, storedEncoding } from './vibefile.js';
 import * as db from './db.js';
 import * as nai from './nai.js';
 import { DEFAULT_DRAFT, normalizeDraft, MODELS } from './models.js';
@@ -28,6 +29,10 @@ export const DEFAULT_SETTINGS = {
   trashAutoDays: 30,
   promptMode: 'chips',
   showTranslation: true,
+  tagColors: true,
+  nsfwBlur: false,
+  nsfwMode: 'nsfw',
+  nsfwWords: null,
   autoSave: true,
 };
 
@@ -55,6 +60,7 @@ export const state = {
   materials: [],
   subscription: null,
   queue: [],
+  queuePaused: false,
   running: false,
   stageId: null,
   promptModes: {},
@@ -69,6 +75,12 @@ export async function init() {
   state.collections = (await db.all('collections')).sort((a, b) => a.createdAt - b.createdAt);
   state.materials = (await db.all('materials')).sort((a, b) => a.createdAt - b.createdAt);
   state.stageId = (await db.kvGet('stageId', null)) || state.images.find((i) => !i.trashed)?.id || null;
+  // what was still waiting before the app closed comes back, paused until 继续
+  const saved = await db.kvGet('queue', null);
+  if (saved?.jobs?.length) {
+    state.queue = saved.jobs.map((j) => ({ ...j, draft: normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...j.draft }), status: j.status === 'held' ? 'held' : 'queued', error: '' }));
+    state.queuePaused = true;
+  }
 }
 
 export async function saveSettings(patch) {
@@ -283,6 +295,16 @@ export async function referenceBlob(key) {
   return (await db.get('blobs', key))?.png || null;
 }
 
+/** For a Vibe from the library: { entry, encoding } (encoding null when it still has to be made). */
+function libraryVibe(ref, model) {
+  if (!ref.vibe) return null;
+  const entry = state.materials.find((m) => m.id === ref.vibe && m.kind === 'vibe');
+  if (!entry) throw new nai.ApiError('Vibe 库里的这一项已经删掉了，请重新选');
+  const encoding = storedEncoding(entry, model, ref.info ?? 1);
+  if (!encoding && !entry.imageKey) throw new nai.ApiError(`「${entry.name}」没有 ${MODELS[model]?.name || model} 的编码，也没带原图，换回它编码时的模型`);
+  return { entry, encoding };
+}
+
 async function vibeCacheKey(ref, model) {
   return `${ref.key}|${model}|${ref.info ?? 1}`;
 }
@@ -297,10 +319,25 @@ export const helpers = {
     return nai.prepareBaseImage(blob, width, height, model);
   },
   async vibeCached(ref, model) {
+    const lib = libraryVibe(ref, model);
+    if (lib) return lib.encoding;
+    if (!ref.key) return null;
     const row = await db.get('vibes', await vibeCacheKey(ref, model));
     return row?.encoding || null;
   },
   async vibeEncoding(ref, model) {
+    const lib = libraryVibe(ref, model);
+    if (lib?.encoding) return lib.encoding;
+    if (lib?.entry && lib.entry.imageKey) {
+      // a library entry with its picture: encode once for this model and keep it in the entry
+      const blob = await referenceBlob(lib.entry.imageKey);
+      if (!blob) throw new nai.ApiError(`「${lib.entry.name}」的参考图不见了`);
+      const encoding = await nai.encodeVibe(state.settings, await nai.referenceImage(blob), model, ref.info ?? 1);
+      const key = MODEL_KEY[model];
+      lib.entry.encodings = { ...(lib.entry.encodings || {}), [key]: { ...(lib.entry.encodings?.[key] || {}), ['i' + (ref.info ?? 1)]: { encoding, params: { information_extracted: ref.info ?? 1 } } } };
+      await saveMaterial(lib.entry);
+      return encoding;
+    }
     const k = await vibeCacheKey(ref, model);
     const row = await db.get('vibes', k);
     if (row?.encoding) return row.encoding;
@@ -324,37 +361,156 @@ export async function estimateDraft(draft = state.draft, count = 1) {
 }
 
 // ---------- generation queue ----------
+// A batch is one press of 生成 (its N pictures, one job each). Pictures go out one at a time, batch by
+// batch; a batch can be held, recounted, moved or removed while it waits. The queue can be paused.
 let jobSeq = 0;
 let currentAbort = null;
+const uid = (p) => p + Date.now().toString(36) + (++jobSeq).toString(36);
+const isPending = (j) => j.status === 'queued' || j.status === 'held';
 
-export function enqueue(draft, count, seedBase = null) {
-  const jobs = [];
-  for (let i = 0; i < count; i++) {
-    jobs.push({
-      id: 'job' + ++jobSeq,
-      draft: structuredClone(draft),
-      seed: seedBase,
-      status: 'queued',
-      error: '',
-      createdAt: Date.now(),
-    });
-  }
-  state.queue.push(...jobs);
+function newJob(draft, seed, batch, status = 'queued') {
+  return { id: uid('job'), batch, draft: structuredClone(draft), seed, status, error: '', createdAt: Date.now() };
+}
+
+let persistTimer;
+function queueChanged() {
   emit('queue');
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    const jobs = state.queue.filter(isPending).map(({ id, batch, draft, seed, status, createdAt }) => ({ id, batch, draft, seed, status, createdAt }));
+    db.kvSet('queue', { jobs, paused: state.queuePaused });
+  }, 250);
+}
+
+/** Adds count pictures as one batch. start: false pauses the queue first, so nothing goes out yet. */
+export function enqueue(draft, count, seedBase = null, { start = true } = {}) {
+  const batch = uid('b');
+  const jobs = Array.from({ length: count }, () => newJob(draft, seedBase, batch));
+  state.queue.push(...jobs);
+  if (!start) state.queuePaused = true;
+  queueChanged();
   run();
   return jobs;
 }
 
+/** Stops everything: the picture being made and all waiting ones. Returns an undo for the waiting ones. */
 export function cancelQueued() {
-  for (const j of state.queue) if (j.status === 'queued') j.status = 'cancelled';
+  const waiting = state.queue.filter(isPending);
+  const was = waiting.map((j) => j.status);
+  for (const j of waiting) j.status = 'cancelled';
   currentAbort?.abort();
-  emit('queue');
+  queueChanged();
+  return () => {
+    waiting.forEach((j, i) => j.status === 'cancelled' && (j.status = was[i]));
+    queueChanged();
+    run();
+  };
+}
+
+/** Skips the picture being made; the rest carry on. */
+export function skipCurrent() {
+  currentAbort?.abort();
+}
+
+export function pauseQueue() {
+  state.queuePaused = true;
+  queueChanged();
+}
+export function resumeQueue() {
+  state.queuePaused = false;
+  queueChanged();
+  run();
 }
 
 export function queueSummary() {
   const active = state.queue.filter((j) => j.status === 'queued' || j.status === 'running');
+  const held = state.queue.filter((j) => j.status === 'held').length;
   const done = state.queue.filter((j) => j.status === 'done').length;
-  return { active: active.length, running: state.queue.find((j) => j.status === 'running'), done, total: state.queue.length };
+  return { active: active.length, held, waiting: state.queue.filter((j) => j.status === 'queued').length, running: state.queue.find((j) => j.status === 'running'), done, total: state.queue.length, paused: state.queuePaused };
+}
+
+/** Batches that still have something to do, in the order they will run. */
+export function queueBatches() {
+  const map = new Map();
+  state.queue.forEach((j, index) => {
+    if (j.op || !j.batch) return;
+    let b = map.get(j.batch);
+    if (!b) map.set(j.batch, (b = { id: j.batch, draft: j.draft, queued: 0, held: 0, done: 0, failed: 0, running: null, order: Infinity }));
+    if (j.status === 'queued') b.queued++;
+    else if (j.status === 'held') b.held++;
+    else if (j.status === 'running') b.running = j;
+    else if (j.status === 'done') b.done++;
+    else if (j.status === 'failed') b.failed++;
+    if (isPending(j)) b.order = Math.min(b.order, index);
+    if (j.status === 'running') b.order = -1;
+  });
+  return [...map.values()].filter((b) => b.running || b.queued || b.held).sort((a, b) => a.order - b.order);
+}
+
+function rebuild(order) {
+  const pendingBy = new Map();
+  for (const j of state.queue) if (isPending(j)) (pendingBy.get(j.batch) || pendingBy.set(j.batch, []).get(j.batch)).push(j);
+  state.queue = [...state.queue.filter((j) => !isPending(j)), ...order.flatMap((id) => pendingBy.get(id) || [])];
+}
+
+/** Moves a waiting batch up (-1) or down (+1). */
+export function moveBatch(id, delta) {
+  const ids = queueBatches().filter((b) => b.queued || b.held).map((b) => b.id);
+  const i = ids.indexOf(id);
+  const k = i + delta;
+  if (i < 0 || k < 0 || k >= ids.length) return;
+  [ids[i], ids[k]] = [ids[k], ids[i]];
+  rebuild(ids);
+  queueChanged();
+}
+
+/** Sets how many pictures of a batch are still to be made (0 removes the rest). */
+export function setBatchCount(id, n) {
+  n = Math.max(0, Math.min(100, Math.round(n)));
+  const pending = state.queue.filter((j) => j.batch === id && isPending(j));
+  const sample = pending[0] || state.queue.find((j) => j.batch === id);
+  if (!sample) return;
+  if (n > pending.length) {
+    const status = pending.length && pending.every((j) => j.status === 'held') ? 'held' : 'queued';
+    const extra = Array.from({ length: n - pending.length }, () => newJob(sample.draft, sample.seed, id, status));
+    const last = pending.at(-1) || state.queue.findLast((j) => j.batch === id);
+    state.queue.splice(state.queue.indexOf(last) + 1, 0, ...extra);
+  } else {
+    const drop = new Set(pending.slice(n));
+    state.queue = state.queue.filter((j) => !drop.has(j));
+  }
+  queueChanged();
+  run();
+}
+
+/** Holds a batch (it is skipped until let go) or lets it go again. */
+export function holdBatch(id, hold) {
+  for (const j of state.queue) if (j.batch === id && isPending(j)) j.status = hold ? 'held' : 'queued';
+  queueChanged();
+  if (!hold) run();
+}
+
+/** Removes what is still waiting in a batch. Returns an undo. */
+export function removeBatch(id) {
+  const gone = state.queue.filter((j) => j.batch === id && isPending(j));
+  if (!gone.length) return () => {};
+  const at = state.queue.indexOf(gone[0]);
+  const next = state.queue.slice(at).find((j) => isPending(j) && j.batch !== id);
+  state.queue = state.queue.filter((j) => !gone.includes(j));
+  queueChanged();
+  return () => {
+    const i = next ? state.queue.indexOf(next) : -1;
+    if (i >= 0) state.queue.splice(i, 0, ...gone);
+    else state.queue.push(...gone);
+    queueChanged();
+    run();
+  };
+}
+
+/** Puts a failed picture back in the queue (as a new batch of one). */
+export function retryJob(job) {
+  job.dismissed = true;
+  return enqueue(job.draft, 1, job.seed ?? null, { start: !state.queuePaused });
 }
 
 async function run() {
@@ -363,11 +519,11 @@ async function run() {
   if (state.settings.keepAwake) keepScreenOn(true);
   try {
     while (true) {
-      const job = state.queue.find((j) => j.status === 'queued');
+      const job = state.queuePaused ? null : state.queue.find((j) => j.status === 'queued');
       if (!job) break;
       job.status = 'running';
       job.startedAt = Date.now();
-      emit('queue');
+      queueChanged();
       currentAbort = new AbortController();
       try {
         const built = await nai.buildRequest(job.draft, helpers, { seed: job.seed ?? undefined });
@@ -388,27 +544,23 @@ async function run() {
         job.status = e.message === '已取消' ? 'cancelled' : 'failed';
         job.error = e.message;
         emit('job-error', { job, error: e });
-        if (e.fatal) {
-          for (const j of state.queue) if (j.status === 'queued') {
-            j.status = 'cancelled';
-            j.error = '前一张失败，已停止';
-          }
-        }
+        // a problem every picture would hit (token, Anlas…): pause instead of burning through the queue
+        if (e.fatal && state.queue.some((j) => j.status === 'queued')) state.queuePaused = true;
       } finally {
         currentAbort = null;
-        emit('queue');
+        queueChanged();
       }
     }
   } finally {
     state.running = false;
     keepScreenOn(false);
     // keep only the latest 50 finished jobs
-    const finished = state.queue.filter((j) => !['queued', 'running'].includes(j.status));
+    const finished = state.queue.filter((j) => !['queued', 'running', 'held'].includes(j.status));
     if (finished.length > 50) {
       const drop = new Set(finished.slice(0, finished.length - 50));
       state.queue = state.queue.filter((j) => !drop.has(j));
     }
-    emit('queue');
+    queueChanged();
   }
 }
 
@@ -426,7 +578,7 @@ export function setStage(id) {
 
 /** Runs a one-off operation (director tool / upscale) and stores results in the library. */
 export async function runOperation(label, fn, parent, extra = {}) {
-  const job = { id: 'job' + ++jobSeq, label, status: 'running', createdAt: Date.now(), op: true };
+  const job = { id: uid('op'), label, status: 'running', createdAt: Date.now(), op: true };
   state.queue.push(job);
   emit('queue');
   if (state.settings.keepAwake) keepScreenOn(true);

@@ -349,3 +349,40 @@ export function mergePrompt(existing, addition) {
   }
   return [String(existing || '').trim().replace(/[,，]\s*$/, ''), ...fresh].filter(Boolean).join(', ');
 }
+
+// ---------- duplicate tags ----------
+/** What two tags must share to count as the same: case, "_" and brackets do not matter. */
+export function dupeKey(chip) {
+  if (!chip || chip.kind !== 'tag') return null;
+  const k = String(chip.text || '')
+    .toLowerCase()
+    .replace(/_/g, ' ')
+    .replace(/^[\s{}[\]()]+|[\s{}[\]()]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return k || null;
+}
+
+/**
+ * Later copies of a tag in one box: Map(index → { of: index of the first copy, removable }).
+ * A copy with a different weight is only marked, never removed.
+ */
+export function findDuplicates(chips) {
+  const first = new Map();
+  const out = new Map();
+  chips.forEach((c, i) => {
+    const k = dupeKey(c);
+    if (!k) return;
+    if (!first.has(k)) return first.set(k, i);
+    const of = first.get(k);
+    out.set(i, { of, removable: Math.abs((c.weight ?? 1) - (chips[of].weight ?? 1)) < 0.001 });
+  });
+  return out;
+}
+
+/** Drops the removable copies. Returns { chips, removed, kept } (kept: copies left because their weight differs). */
+export function removeDuplicates(chips) {
+  const d = findDuplicates(chips);
+  const out = chips.filter((_, i) => !d.get(i)?.removable);
+  return { chips: out, removed: chips.length - out.length, kept: [...d.values()].filter((x) => !x.removable).length };
+}

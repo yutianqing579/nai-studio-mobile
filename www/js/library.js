@@ -5,12 +5,16 @@ import { state, on, emit, saveSettings } from './store.js';
 import { MODELS, DIRECTOR_TOOLS, EMOTIONS } from './models.js';
 import * as dict from './dict.js';
 import { saveImage, share, copyText, pickFiles } from './native.js';
-import { readPng } from './png.js';
+import { toPngBytes } from './png.js';
 import * as nai from './nai.js';
 import { normTag } from './prompt.js';
 import { openInpaint } from './inpaint.js';
+import { openOutpaint } from './outpaint.js';
+import { openEnhance } from './enhance.js';
 import { savePackDialog } from './packs.js';
 import { asPngBlob, isCompressed } from './storage.js';
+import { shouldBlur, revealingAll, setRevealAll, revealOne, nsfwHit } from './nsfw.js';
+import { imageVibeRefs } from './vibes.js';
 
 const PAGE = 60;
 
@@ -74,6 +78,9 @@ export function libraryView() {
       h('div.search-wrap', {}, icon('ri-search-line'), search),
       iconBtn('ri-filter-3-line', filterMenu, { title: '筛选', cls: filter.model || filter.source ? 'on' : '' }),
       iconBtn('ri-upload-2-line', importImages, { title: '导入图片' }),
+      state.settings.nsfwBlur
+        ? iconBtn(revealingAll() ? 'ri-eye-line' : 'ri-eye-off-line', () => setRevealAll(!revealingAll()), { title: revealingAll() ? '恢复模糊' : '暂时显示全部', cls: revealingAll() ? 'on' : '' })
+        : null,
       iconBtn(selecting ? 'ri-close-line' : 'ri-checkbox-multiple-line', () => setSelecting(!selecting), { title: '多选' }),
     );
   }
@@ -273,9 +280,10 @@ export function libraryView() {
     const im = h('img', { alt: '', 'data-id': img.id, draggable: false }); // otherwise WebView's long press drags the picture
     io.observe(im);
     const el = h(
-      'button.tile' + (selected.has(img.id) ? '.selected' : ''),
+      'button.tile' + (selected.has(img.id) ? '.selected' : '') + (shouldBlur(img) ? '.blurred' : ''),
       { type: 'button', style: { aspectRatio: `${img.width || 1} / ${img.height || 1}` } },
       im,
+      shouldBlur(img) ? h('span.tile-blur', {}, icon('ri-eye-off-line')) : null,
       img.favorite ? h('span.tile-fav', {}, icon('ri-heart-3-fill')) : null,
       !img.hasMeta ? h('span.tile-badge', {}, '无信息') : null,
       selecting ? h('span.tile-check', {}, icon(selected.has(img.id) ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line')) : null,
@@ -305,6 +313,18 @@ export function libraryView() {
   }
 
   on('library', () => renderGrid());
+  on('blur', () => {
+    renderHeader();
+    renderGrid();
+  });
+  let blurSeen = `${state.settings.nsfwBlur}|${state.settings.nsfwMode}|${(state.settings.nsfwWords || []).join()}`;
+  on('settings', () => {
+    const now = `${state.settings.nsfwBlur}|${state.settings.nsfwMode}|${(state.settings.nsfwWords || []).join()}`;
+    if (now === blurSeen) return;
+    blurSeen = now;
+    renderHeader();
+    renderGrid();
+  });
   on('collections', () => {
     renderChips();
     renderGrid();
@@ -317,29 +337,17 @@ export function libraryView() {
 }
 
 export async function importImages() {
-  const files = await pickFiles({ accept: 'image/png,image/*', multiple: true });
+  const files = await pickFiles({ accept: 'image/png,image/webp,image/*', multiple: true });
   if (!files.length) return;
   let ok = 0;
   let noMeta = 0;
   toast(`正在导入 ${files.length} 张…`);
   for (const f of files) {
     try {
-      const bytes = new Uint8Array(await f.arrayBuffer());
-      const info = readPng(bytes);
-      if (!info) {
-        // not a PNG: still keep it (as PNG converted) so it can be used as a reference
-        const bmp = await createImageBitmap(f);
-        const c = document.createElement('canvas');
-        c.width = bmp.width;
-        c.height = bmp.height;
-        c.getContext('2d').drawImage(bmp, 0, 0);
-        const png = await new Promise((r) => c.toBlob(r, 'image/png'));
-        await store.addImage(new Uint8Array(await png.arrayBuffer()), { source: 'import', name: f.name.replace(/\.\w+$/, '') });
-        noMeta++;
-      } else {
-        const rec = await store.addImage(bytes, { source: 'import', name: f.name.replace(/\.png$/i, '') });
-        if (!rec.hasMeta) noMeta++;
-      }
+      // WebP and other formats are kept as PNG with their alpha intact, so hidden NovelAI info is read too
+      const bytes = await toPngBytes(new Uint8Array(await f.arrayBuffer()));
+      const rec = await store.addImage(bytes, { source: 'import', name: f.name.replace(/\.\w+$/, '') });
+      if (!rec.hasMeta) noMeta++;
       ok++;
     } catch (e) {
       console.error(e);
@@ -411,11 +419,16 @@ export async function openDetail(id, ids = null) {
     }, 220);
   };
   const release = pushBack(close);
-  const off = on('library', () => {
+  const offLib = on('library', () => {
     rec = store.imageById(rec.id);
     if (!rec) close();
     else render();
   });
+  const offBlur = on('blur', () => render());
+  const off = () => {
+    offLib();
+    offBlur();
+  };
 
   async function render() {
     if (url) URL.revokeObjectURL(url);
@@ -429,8 +442,14 @@ export async function openDetail(id, ids = null) {
       }
     };
     const img = h('img.detail-img', { src: url, alt: '' });
-    const imgWrap = h('div.detail-img-wrap', { style: { aspectRatio: `${rec.width} / ${rec.height}` } }, img);
-    imgWrap.addEventListener('click', () => openViewer(url));
+    const blurred = shouldBlur(rec);
+    const imgWrap = h(
+      'div.detail-img-wrap' + (blurred ? '.blurred' : ''),
+      { style: { aspectRatio: `${rec.width} / ${rec.height}` } },
+      img,
+      blurred ? h('div.blur-cover', {}, icon('ri-eye-off-line'), h('span', {}, '点一下显示')) : null,
+    );
+    imgWrap.addEventListener('click', () => (shouldBlur(rec) ? revealOne(rec.id) : openViewer(url)));
     let sx = 0;
     let sy = 0;
     imgWrap.addEventListener('touchstart', (e) => {
@@ -509,6 +528,7 @@ export async function openDetail(id, ids = null) {
   async function toWorkbench() {
     const d = await store.imageToDraft(rec);
     if (!d) return toast('这张图没有生成信息');
+    if (!rec.draft && !d.vibes?.length) d.vibes = await imageVibeRefs(rec, d.model).catch(() => []);
     store.replaceDraft({ ...d, seed: rec.seed ?? d.seed, seedLocked: false });
     store.setStage(rec.id);
     close();
@@ -544,6 +564,8 @@ export async function openDetail(id, ids = null) {
     const caps = MODELS[state.draft.model];
     const v = await choose('修图与参考', [
       { value: 'inpaint', label: '局部重绘', icon: 'ri-brush-line', hint: '涂出要重画的地方，其余保持不变' },
+      { value: 'outpaint', label: '扩图', icon: 'ri-expand-diagonal-line', hint: '把画布往外拉，新区域由 AI 画出来' },
+      { value: 'enhance', label: '增强', icon: 'ri-sparkling-line', hint: '用这张图的提示词再细化一遍，可同时放大' },
       { value: 'base', label: '用作底图（图生图）', icon: 'ri-image-2-line', disabled: !caps.img2img, hint: caps.img2img ? '' : '当前模型不支持' },
       { value: 'vibe', label: '用作 Vibe 参考', icon: 'ri-contrast-drop-2-line', disabled: !caps.vibe, hint: caps.vibe ? '' : '只在 V4.5 上可用' },
       { value: 'precise', label: '用作精确参考', icon: 'ri-user-star-line', disabled: !caps.precise, hint: caps.precise ? '' : '只在 V4.5 和 V5 上可用' },
@@ -551,8 +573,9 @@ export async function openDetail(id, ids = null) {
       ...DIRECTOR_TOOLS.map((t) => ({ value: 'dir:' + t.id, label: t.name, icon: t.icon, hint: t.expensive ? '导演工具 · 较贵' : '导演工具' })),
     ]);
     if (!v) return;
-    if (v === 'inpaint') {
-      openInpaint(rec, (last) => {
+    if (v === 'inpaint' || v === 'outpaint' || v === 'enhance') {
+      const open = { inpaint: openInpaint, outpaint: openOutpaint, enhance: openEnhance }[v];
+      open(rec, (last) => {
         rec = last;
         render();
       });
@@ -642,6 +665,11 @@ export async function openDetail(id, ids = null) {
       { value: 'collection', label: '加入收藏集', icon: 'ri-folder-add-line' },
       { value: 'seed', label: '用这张的 Seed', icon: 'ri-seedling-line', disabled: rec.seed == null },
       { value: 'pack', label: '把提示词存为组合', icon: 'ri-inbox-archive-line', disabled: !rec.hasMeta && !rec.draft },
+      typeof rec.nsfw === 'boolean'
+        ? { value: 'nsfw-auto', label: '恢复自动判断敏感', icon: 'ri-refresh-line', hint: rec.nsfw ? '现在：手动标为敏感' : '现在：手动标为不敏感' }
+        : nsfwHit(rec)
+          ? { value: 'nsfw-off', label: '标为不敏感', icon: 'ri-eye-line', hint: `因为有「${nsfwHit(rec)}」被当成敏感图` }
+          : { value: 'nsfw-on', label: '标为敏感', icon: 'ri-eye-off-line', hint: '开了「模糊敏感图片」时会模糊显示' },
       rec.trashed
         ? { value: 'forever', label: '彻底删除', icon: 'ri-delete-bin-2-line' }
         : { value: 'trash', label: '移入回收站', icon: 'ri-delete-bin-line' },
@@ -655,7 +683,16 @@ export async function openDetail(id, ids = null) {
       if (!d) return toast('这张图没有生成信息');
       savePackDialog(d, { title: '把这张图的提示词存为组合' });
     }
-    else if (v === 'seed') {
+    else if (v === 'nsfw-on' || v === 'nsfw-off' || v === 'nsfw-auto') {
+      await store.updateImages([rec.id], (img) => {
+        if (v === 'nsfw-auto') {
+          delete img.nsfw;
+          return {};
+        }
+        return { nsfw: v === 'nsfw-on' };
+      });
+      toast(v === 'nsfw-on' ? '已标为敏感' : v === 'nsfw-off' ? '已标为不敏感' : '已恢复自动判断');
+    } else if (v === 'seed') {
       store.setDraft({ seed: rec.seed, seedLocked: true });
       toast(`已固定 Seed ${rec.seed}`);
     } else if (v === 'trash') {
@@ -752,7 +789,7 @@ export function pickFromLibrary(title = '从图库选') {
       const im = h('img', { alt: '', loading: 'lazy' });
       store.thumbUrl(img.id).then((u) => (im.src = u));
       wallPick.add(
-        h('button.tile', {
+        h('button.tile' + (shouldBlur(img) ? '.blurred' : ''), {
           type: 'button',
           style: { aspectRatio: `${img.width} / ${img.height}` },
           onclick: () => {
