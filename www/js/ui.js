@@ -88,7 +88,7 @@ export function fill(el, ...kids) {
 // re-drawn by then. The guard lifts shortly after the finger comes up, or at the next press.
 let tapGuard = false;
 let dropGuard = null;
-function guardNextClick() {
+export function guardNextClick() {
   dropGuard?.();
   tapGuard = true;
   let timer = null;

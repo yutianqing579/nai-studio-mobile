@@ -611,6 +611,19 @@ i[class*=' ri-'] {
 .prompt-editor.selecting .chip {
   transition: background 0.12s, border-color 0.12s;
 }
+/* sideways swipes over the tags pick them; up and down still scroll */
+.prompt-editor.selecting .chips {
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.prompt-editor.swiping .chip:not(.picked):active {
+  background: var(--surface-2);
+}
+.prompt-editor.swiping .chip {
+  transition: background 0.06s, border-color 0.06s;
+}
 .chip.picked {
   background: color-mix(in srgb, var(--accent) 22%, var(--surface-2));
   border-color: var(--accent);

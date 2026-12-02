@@ -619,6 +619,18 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** A very light tick for each step of a gesture, like a text handle moving. */
+        @JavascriptInterface
+        public void tick() {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (web == null) return;
+                    int kind = Build.VERSION.SDK_INT >= 27 ? HapticFeedbackConstants.TEXT_HANDLE_MOVE : HapticFeedbackConstants.CLOCK_TICK;
+                    web.performHapticFeedback(kind);
+                }
+            });
+        }
+
         @JavascriptInterface
         public void setBarColor(final String color) {
             runOnUiThread(new Runnable() {

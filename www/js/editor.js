@@ -1,12 +1,12 @@
 // Prompt editor: tags as chips with Chinese translations, or plain text.
-import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack, promptDialog } from './ui.js';
+import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack, promptDialog, guardNextClick } from './ui.js';
 import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken, findDuplicates, removeDuplicates } from './prompt.js';
 import { CONTROL_GROUPS, matchControl, controlConflicts, suggestControls, isV5, normControl } from './v5controls.js';
 import * as dict from './dict.js';
-import { state, on, emit, pools, promptModeOf, setPromptMode, saveMaterial } from './store.js';
+import { state, on, emit, pools, promptModeOf, setPromptMode, saveMaterial, saveSettings } from './store.js';
 import { MODELS } from './models.js';
 import * as danbooru from './danbooru.js';
-import { copyText, readClipboard } from './native.js';
+import { copyText, readClipboard, hapticTick } from './native.js';
 
 // NovelAI's own quality words and the like are not Danbooru tags
 const NAI_ONLY = /^(very )?aesthetic$|^masterpiece$|^(best|amazing|great|good|normal|bad|worst|low) quality$|^(very )?displeasing$|^no text$|^year \d{4}$|^\d{4}s \(style\)$|^location$|^(rating|source|score|artist|text):/i;
@@ -376,7 +376,7 @@ export function promptEditor(opts) {
         }, { iconName: 'ri-file-copy-line', cls: 'ghost small' }),
         btn('词典', () => editTranslation(chip.text), { iconName: 'ri-translate-2', cls: 'ghost small' }),
       ),
-      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置；长按后原地松手可以多选') : null,
+      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置；长按后原地松手可以多选，多选时横着滑过 Tag 能连着选') : null,
     );
     const s = sheet({
       title: '编辑 Tag',
@@ -626,10 +626,15 @@ export function promptEditor(opts) {
     host?.classList.add('tag-selecting');
     selRelease = pushBack(() => exitSelect());
     renderBody();
+    if (!state.settings.hintSwipePick && chips.length > 2) {
+      toast('小技巧：横着滑过 Tag 可以一口气选中一串');
+      saveSettings({ hintSwipePick: true });
+    }
   }
 
   function exitSelect({ quiet = false } = {}) {
     if (!sel) return;
+    swipeStop();
     sel = null;
     if (closeOtherPicking === exitSelect) closeOtherPicking = null;
     selBar.parentElement?.classList.remove('tag-selecting');
@@ -767,6 +772,7 @@ export function promptEditor(opts) {
       x: p.x,
       y: p.y,
       scroller: scrollParent(wrap),
+      cover: coverTop(),
       lockUntil: 0,
       raf: 0,
       release: pushBack(() => lp.cancel()),
@@ -860,20 +866,7 @@ export function promptEditor(opts) {
   /** Scrolls the page while the finger is held near its top or bottom edge. */
   function autoScroll() {
     if (!rd) return;
-    const sc = rd.scroller;
-    const page = sc === document.scrollingElement || sc === document.documentElement;
-    const r = page ? { top: 0, bottom: innerHeight } : sc.getBoundingClientRect();
-    const top = Math.max(r.top, 0);
-    const bottom = Math.min(r.bottom, innerHeight);
-    const zone = 70;
-    let v = 0;
-    if (rd.y < top + zone) v = -((top + zone - rd.y) / zone) * 16;
-    else if (rd.y > bottom - zone) v = ((rd.y - (bottom - zone)) / zone) * 16;
-    if (v) {
-      const was = sc.scrollTop;
-      sc.scrollTop += Math.max(-18, Math.min(18, v));
-      if (sc.scrollTop !== was) placeHolder();
-    }
+    if (edgeScroll(rd.scroller, rd.y, 0, rd.cover)) placeHolder();
     rd.raf = requestAnimationFrame(autoScroll);
   }
 
@@ -895,6 +888,145 @@ export function promptEditor(opts) {
     }
     if (!dropped || !el.isConnected || order.length !== chips.length || order.every((v, k) => v === k)) return renderBody();
     commitOrder(order);
+  }
+
+  // ---------- while picking: swipe sideways over the tags to pick (or unpick) a run of them ----------
+  // As in a phone's photo gallery: the run goes from the tag the finger started on to the one under it
+  // now, in prompt order, so going on to the next line takes the rest of this line too, and going back
+  // gives the tags back their state. Starting on an unpicked tag picks, on a picked one unpicks.
+  // A swipe that starts up or down still scrolls, and holding still still picks the tags up to move them.
+  const SWIPE_SLOP = 10;
+  let sw = null;
+
+  /** Where a bar floating over the bottom of the page (the generate bar, the picking bar) begins. */
+  function coverTop() {
+    let top = innerHeight;
+    for (const b of [selBar, root.closest('.view')?.querySelector(':scope > .gen-bar')]) {
+      if (!b?.isConnected || getComputedStyle(b).visibility === 'hidden') continue;
+      const r = b.getBoundingClientRect();
+      if (r.height) top = Math.min(top, r.top);
+    }
+    return top;
+  }
+
+  /**
+   * Scrolls sc a little when y is near its top or bottom edge (dir: -1 only up, 1 only down). True if it moved.
+   * The bottom edge is where a floating bottom bar starts, so the finger need not go onto the bar.
+   */
+  function edgeScroll(sc, y, dir = 0, cover = innerHeight) {
+    const page = sc === document.scrollingElement || sc === document.documentElement;
+    const r = page ? { top: 0, bottom: innerHeight } : sc.getBoundingClientRect();
+    const top = Math.max(r.top, 0);
+    const bottom = Math.min(r.bottom, innerHeight, cover);
+    const zone = 70;
+    let v = 0;
+    if (y < top + zone && dir <= 0) v = -((top + zone - y) / zone) * 16;
+    else if (y > bottom - zone && dir >= 0) v = ((y - (bottom - zone)) / zone) * 16;
+    if (!v) return false;
+    const was = sc.scrollTop;
+    sc.scrollTop += Math.max(-18, Math.min(18, v));
+    return sc.scrollTop !== was;
+  }
+
+  /** The tag at a point, or the nearest one: the nearest line first, then the nearest tag in it. */
+  function chipIndexAt(wrap, x, y) {
+    let best = -1;
+    let bestD = Infinity;
+    for (const c of wrap.querySelectorAll(':scope > .chip')) {
+      const b = c.getBoundingClientRect();
+      if (!b.width) continue;
+      const ddx = x < b.left ? b.left - x : x > b.right ? x - b.right : 0;
+      const ddy = y < b.top ? b.top - y : y > b.bottom ? y - b.bottom : 0;
+      const d = ddy * 1000 + ddx;
+      if (d < bestD) {
+        bestD = d;
+        best = Number(c.dataset.i);
+      }
+    }
+    return best;
+  }
+
+  function swipeStart(wrap, e) {
+    if (!sel || rd || sw || e.button > 0 || e.isPrimary === false) return;
+    sw = { wrap, id: e.pointerId, x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, active: false };
+    window.addEventListener('pointermove', swipeMove, true);
+    window.addEventListener('pointerup', swipeEnd, true);
+    window.addEventListener('pointercancel', swipeEnd, true);
+  }
+
+  function swipeMove(e) {
+    if (!sw || e.pointerId !== sw.id) return;
+    if (!sel || rd || !sw.wrap.isConnected) return swipeStop();
+    sw.lx = e.clientX;
+    sw.ly = e.clientY;
+    if (!sw.active) {
+      const dx = e.clientX - sw.x;
+      const dy = e.clientY - sw.y;
+      if (Math.hypot(dx, dy) <= SWIPE_SLOP) return;
+      if (Math.abs(dy) >= Math.abs(dx)) return swipeStop(); // up or down: that is scrolling
+      if (Math.abs(dx) < Math.abs(dy) * 1.3) return; // too slanted to tell yet
+      const from = chipIndexAt(sw.wrap, sw.x, sw.y);
+      if (from < 0) return swipeStop();
+      Object.assign(sw, { active: true, from, to: -1, base: new Set(sel), on: !sel.has(from), tick: 0 });
+      sw.scroller = scrollParent(sw.wrap);
+      sw.cover = coverTop();
+      root.classList.add('swiping');
+      guardNextClick(); // the tag the finger lifts on must not toggle back
+      sw.raf = requestAnimationFrame(swipeScroll);
+    }
+    swipeTo(chipIndexAt(sw.wrap, sw.lx, sw.ly));
+  }
+
+  function swipeTo(to) {
+    if (!sw?.active || to < 0 || to === sw.to) return;
+    sw.to = to;
+    const lo = Math.min(sw.from, to);
+    const hi = Math.max(sw.from, to);
+    const next = new Set(sw.base);
+    for (let k = lo; k <= hi && k < chips.length; k++) {
+      if (sw.on) next.add(k);
+      else next.delete(k);
+    }
+    const changed = next.size !== sel.size || [...next].some((k) => !sel.has(k));
+    sel = next;
+    if (!changed) return;
+    paintPicks();
+    const now = performance.now();
+    if (now - sw.tick > 35) {
+      sw.tick = now;
+      hapticTick();
+    }
+  }
+
+  /** Near the top or bottom edge the page scrolls on, but only once the finger has headed that way. */
+  function swipeScroll() {
+    if (!sw?.active) return;
+    const dir = sw.ly > sw.y + 16 ? 1 : sw.ly < sw.y - 16 ? -1 : null;
+    if (dir !== null && edgeScroll(sw.scroller, sw.ly, dir, sw.cover)) {
+      sw.to = -1; // the tags moved under the finger
+      swipeTo(chipIndexAt(sw.wrap, sw.lx, sw.ly));
+    }
+    sw.raf = requestAnimationFrame(swipeScroll);
+  }
+
+  function swipeEnd(e) {
+    if (!sw || e.pointerId !== sw.id) return;
+    // a cancelled swipe (the browser or the system took the gesture) leaves the picks as they were
+    if (e.type === 'pointercancel' && sw.active && sel) {
+      sel = sw.base;
+      paintPicks();
+    }
+    swipeStop();
+  }
+
+  function swipeStop() {
+    if (!sw) return;
+    cancelAnimationFrame(sw.raf);
+    window.removeEventListener('pointermove', swipeMove, true);
+    window.removeEventListener('pointerup', swipeEnd, true);
+    window.removeEventListener('pointercancel', swipeEnd, true);
+    root.classList.remove('swiping');
+    sw = null;
   }
 
   function renderBody() {
@@ -931,6 +1063,10 @@ export function promptEditor(opts) {
     let wrap = body.querySelector(':scope > .chips');
     if (!wrap) {
       wrap = h('div.chips');
+      const w = wrap;
+      w.addEventListener('pointerdown', (e) => swipeStart(w, e));
+      // belt and braces: a sideways swipe that picks tags never scrolls the page
+      w.addEventListener('touchmove', (e) => sw?.active && e.cancelable && e.preventDefault(), { passive: false });
       body.replaceChildren(wrap);
     }
     for (const old of [...wrap.children]) if (old !== addWrap) old.remove();

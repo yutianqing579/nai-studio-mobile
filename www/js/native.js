@@ -161,6 +161,11 @@ export function haptic() {
     } catch {}
 }
 
+/** A much lighter tick, for each step of a gesture (a swipe picking up one more tag). Silent on the web. */
+export function hapticTick() {
+  if (NB && typeof NB.tick === 'function') NB.tick();
+}
+
 export function setBarColor(color) {
   NB?.setBarColor(color);
 }
