@@ -687,16 +687,31 @@ html.has-bg .view > .tag-sel-bar {
 }
 .sel-act {
   display: flex;
+  flex: none;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 1px;
-  min-width: 46px;
+  min-width: 42px;
   height: 46px;
   padding: 0 2px;
   border-radius: 12px;
   font-size: 11px;
+  white-space: nowrap;
   color: var(--text);
+}
+/* six actions: fit on a 360 px phone; anything narrower scrolls sideways instead of squeezing */
+.sel-bar.tag-sel-bar {
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tag-sel-bar::-webkit-scrollbar {
+  display: none;
+}
+.tag-sel-bar > .icon-btn,
+.tag-sel-bar > .sel-count {
+  flex: none;
 }
 .sel-act i {
   font-size: 19px;

@@ -1,9 +1,9 @@
 // Prompt editor: tags as chips with Chinese translations, or plain text.
-import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack } from './ui.js';
+import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack, promptDialog } from './ui.js';
 import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken, findDuplicates, removeDuplicates } from './prompt.js';
 import { CONTROL_GROUPS, matchControl, controlConflicts, suggestControls, isV5, normControl } from './v5controls.js';
 import * as dict from './dict.js';
-import { state, on, pools, promptModeOf, setPromptMode } from './store.js';
+import { state, on, emit, pools, promptModeOf, setPromptMode, saveMaterial } from './store.js';
 import { MODELS } from './models.js';
 import * as danbooru from './danbooru.js';
 import { copyText, readClipboard } from './native.js';
@@ -655,6 +655,7 @@ export function promptEditor(opts) {
       act('ri-skip-left-line', '最前', () => moveGroup('front')),
       act('ri-skip-right-line', '最后', () => moveGroup('end')),
       act('ri-file-copy-line', '复制', copyPicked),
+      act('ri-bookmark-line', '存片段', savePicked),
       act('ri-delete-bin-line', '删除', deletePicked, { danger: true }),
     );
   }
@@ -695,6 +696,19 @@ export function promptEditor(opts) {
     if (!g.length) return;
     await copyText(chipsToString(g.map((k) => chips[k])));
     toast(`已复制 ${g.length} 个 Tag`);
+  }
+
+  /** Saves just the picked tags (weights and all) as a 素材片段. */
+  async function savePicked() {
+    const g = picked();
+    if (!g.length) return;
+    const list = g.map((k) => chips[k]);
+    const label = (c) => translateChip(c).split('，')[0] || c.text;
+    const guess = list.slice(0, 2).map(label).join('、') + (list.length > 2 ? ` 等 ${list.length} 个` : '');
+    const name = await promptDialog(`存为素材片段（${list.length} 个 Tag）`, guess.slice(0, 40));
+    if (!name?.trim()) return;
+    await saveMaterial({ kind: 'snippet', name: name.trim(), text: chipsToString(list) });
+    toast(`已存为素材片段「${name.trim()}」`, '', { action: '去看看', onAction: () => emit('navigate', 'materials') });
   }
 
   function deletePicked() {

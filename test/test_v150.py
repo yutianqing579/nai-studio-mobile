@@ -217,6 +217,63 @@ def run(page):
     clip = page.evaluate('navigator.clipboard.readText()')
     check('复制 copies the picked tags', clip == 'beta, delta, zeta', clip)
 
+    # ---- save the picked tags as a 素材片段 ----
+    fits = page.evaluate("(() => { const b = document.querySelector('.tag-sel-bar'); return [b.scrollWidth, b.clientWidth, [...b.children].map(k => k.className + ':' + Math.round(k.getBoundingClientRect().width))]; })()")
+    check('all six actions fit in the bar on a 390 px phone', fits[0] <= fits[1] + 1, str(fits))
+    page.screenshot(path=f'{OUT}/150-05-save-bar.png')
+    act('存片段').click()
+    page.wait_for_timeout(300)
+    name_input = page.locator('.sheet-layer input.input').last
+    check('存片段 asks for a name, with a guess from the tags', name_input.input_value().startswith('beta') and '等 3 个' in name_input.input_value(), name_input.input_value())
+    name_input.fill('三个希腊字母')
+    page.locator('.sheet-actions .btn.primary').last.click()
+    page.wait_for_timeout(400)
+    m = page.evaluate("import('/js/store.js').then(s => s.state.materials.find(m => m.name === '三个希腊字母'))")
+    check('only the picked tags are saved, in order', m and m['kind'] == 'snippet' and m['text'] == 'beta, delta, zeta', str(m))
+    check('… and picking goes on', bar().count() == 1 and count_text() == '已选 3')
+    check('the toast offers to go and look', '已存为素材片段「三个希腊字母」' in page.locator('#toast').inner_text() and page.locator('#toast .toast-act', has_text='去看看').count() == 1)
+    # a weighted tag keeps its weight
+    tap('beta')
+    tap('delta')
+    tap('zeta')
+    page.evaluate("""async () => { const s = await import('/js/store.js'); s.setDraft({ prompt: '1.3::beta::, delta, {zeta}, alpha, gamma, epsilon, eta, theta' }); }""")
+    page.wait_for_timeout(300)
+    if bar().count() == 0:
+        hold_release('alpha')
+    else:
+        tap('alpha')
+    tap('zeta')
+    act('存片段').click()
+    page.wait_for_timeout(300)
+    page.locator('.sheet-layer input.input').last.fill('带权重')
+    page.locator('.sheet-actions .btn.primary').last.click()
+    page.wait_for_timeout(400)
+    m2 = page.evaluate("import('/js/store.js').then(s => s.state.materials.find(m => m.name === '带权重'))")
+    want = page.evaluate("""async () => { const p = await import('/js/prompt.js'); const c = p.parseChips('1.3::beta::, delta, {zeta}, alpha'); return p.chipsToString([c[2], c[3]]); }""")
+    check('weights are kept in the snippet', m2 and m2['text'] == want, f"{m2 and m2['text']} != {want}")
+    page.locator('#toast .toast-act', has_text='去看看').click()
+    page.wait_for_timeout(500)
+    check('去看看 opens 素材 with the new snippet there', page.locator('.materials').is_visible() and page.locator('.materials', has_text='带权重').count() == 1)
+    page.click('.nav-item[data-tab=workbench]')
+    page.wait_for_timeout(400)
+    page.evaluate("""async () => { const s = await import('/js/store.js'); s.setDraft({ prompt: 'beta, delta, zeta, alpha, gamma, epsilon, eta, theta' }); }""")
+    page.wait_for_timeout(300)
+    if bar().count() == 0:
+        hold_release('beta')
+    for t in ('beta', 'delta', 'zeta'):
+        if t not in picked():
+            tap(t)
+    for t in picked():
+        if t not in ('beta', 'delta', 'zeta'):
+            tap(t)
+    page.set_viewport_size({'width': 360, 'height': 780})
+    page.wait_for_timeout(300)
+    narrow = page.evaluate("(() => { const b = document.querySelector('.tag-sel-bar'); const del = [...b.querySelectorAll('.sel-act')].pop(); b.scrollLeft = b.scrollWidth; const r = del.getBoundingClientRect(); return { scroll: b.scrollWidth > b.clientWidth, reach: r.right <= innerWidth + 1 && r.left >= 0 }; })()")
+    check('on a 360 px phone the bar slides sideways so every action is reachable', narrow['reach'], str(narrow))
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.wait_for_timeout(300)
+    page.evaluate("document.querySelector('.tag-sel-bar').scrollLeft = 0")
+
     # ---- delete with undo ----
     act('删除').click()
     page.wait_for_timeout(250)
