@@ -112,27 +112,35 @@ export function replaceDraft(draft) {
 // ---------- library ----------
 
 const urlCache = new Map();
+const pendingThumbs = new Map();
 export async function blobs(id) {
   return db.get('blobs', id);
 }
 const URL_CACHE_MAX = 500;
-export async function thumbUrl(id) {
+export function thumbUrl(id) {
   if (urlCache.has(id)) {
     const u = urlCache.get(id);
     urlCache.delete(id); // keep the most recently used at the end
     urlCache.set(id, u);
-    return u;
+    return Promise.resolve(u);
   }
-  const b = await db.get('blobs', id);
-  if (!b) return '';
-  const url = URL.createObjectURL(b.thumb || b.png);
-  urlCache.set(id, url);
-  if (urlCache.size > URL_CACHE_MAX) {
-    const [oldId, oldUrl] = urlCache.entries().next().value;
-    urlCache.delete(oldId);
-    setTimeout(() => URL.revokeObjectURL(oldUrl), 30000);
-  }
-  return url;
+  if (pendingThumbs.has(id)) return pendingThumbs.get(id);
+  const pending = db.get('blobs', id).then((b) => {
+    // A deleted image can finish loading after its cache entry was removed.
+    if (!b || pendingThumbs.get(id) !== pending) return '';
+    const url = URL.createObjectURL(b.thumb || b.png);
+    urlCache.set(id, url);
+    if (urlCache.size > URL_CACHE_MAX) {
+      const [oldId, oldUrl] = urlCache.entries().next().value;
+      urlCache.delete(oldId);
+      setTimeout(() => URL.revokeObjectURL(oldUrl), 30000);
+    }
+    return url;
+  }).finally(() => {
+    if (pendingThumbs.get(id) === pending) pendingThumbs.delete(id);
+  });
+  pendingThumbs.set(id, pending);
+  return pending;
 }
 export async function fullUrl(id) {
   const b = await db.get('blobs', id);
@@ -205,6 +213,7 @@ export async function deleteForever(ids) {
   await db.deleteImages(ids);
   state.images = state.images.filter((i) => !set.has(i.id));
   for (const id of ids) {
+    pendingThumbs.delete(id);
     const u = urlCache.get(id);
     if (u) URL.revokeObjectURL(u);
     urlCache.delete(id);

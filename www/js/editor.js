@@ -1,5 +1,5 @@
 // Prompt editor: tags as chips with Chinese translations, or plain text.
-import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack, promptDialog, guardNextClick } from './ui.js';
+import { h, icon, iconBtn, sheet, toast, btn, confirmDialog, choose, rangeControl, longPress, scrollParent, pushBack, promptDialog, guardNextClick, afterPress, holdPress } from './ui.js';
 import { parseChips, chipsToString, editChip, makeChip, fmtWeight, randomTokens, randomToken, findDuplicates, removeDuplicates } from './prompt.js';
 import { CONTROL_GROUPS, matchControl, controlConflicts, suggestControls, isV5, normControl } from './v5controls.js';
 import * as dict from './dict.js';
@@ -376,7 +376,7 @@ export function promptEditor(opts) {
         }, { iconName: 'ri-file-copy-line', cls: 'ghost small' }),
         btn('词典', () => editTranslation(chip.text), { iconName: 'ri-translate-2', cls: 'ghost small' }),
       ),
-      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置；长按后原地松手可以多选，多选时横着滑过 Tag 能连着选') : null,
+      chips.length > 1 ? h('div.help.chip-drag-hint', {}, icon('ri-drag-move-2-line'), ' 长按 Tag 可以直接拖到想要的位置；长按后原地松手可以多选，多选时横着滑过 Tag 能连着选，按住选中 Tag 右侧的 ⠿ 可以一起拖动') : null,
     );
     const s = sheet({
       title: '编辑 Tag',
@@ -613,7 +613,7 @@ export function promptEditor(opts) {
   const picked = () => [...sel].sort((a, b) => a - b);
 
   function enterSelect(first = []) {
-    if (currentMode() !== 'chips' || sel) return;
+    if (disposed || currentMode() !== 'chips' || sel) return;
     if (closeOtherPicking) closeOtherPicking();
     closeOtherPicking = exitSelect;
     addInput?.blur();
@@ -626,9 +626,15 @@ export function promptEditor(opts) {
     host?.classList.add('tag-selecting');
     selRelease = pushBack(() => exitSelect());
     renderBody();
-    if (!state.settings.hintSwipePick && chips.length > 2) {
-      toast('小技巧：横着滑过 Tag 可以一口气选中一串');
-      saveSettings({ hintSwipePick: true });
+    // the tip once; who saw 1.7.3's swipe tip hears only about the handle, which is new in 1.7.4
+    const tip = !state.settings.hintSwipePick
+      ? '小技巧：横着滑过 Tag 可以一口气选中一串；按住选中 Tag 右侧的 ⠿ 可以一起拖动'
+      : !state.settings.hintGripMove
+        ? '多选时，按住选中 Tag 右侧的 ⠿ 才会一起拖动；在 Tag 上滑动只会选取'
+        : '';
+    if (tip && chips.length > 2) {
+      toast(tip);
+      saveSettings({ hintSwipePick: true, hintGripMove: true });
     }
   }
 
@@ -642,7 +648,7 @@ export function promptEditor(opts) {
     selBar = null;
     selRelease();
     selRelease = null;
-    root.classList.remove('selecting');
+    root.classList.remove('selecting', 'all-picked');
     if (!quiet) renderBody();
   }
 
@@ -650,6 +656,7 @@ export function promptEditor(opts) {
     if (!selBar) return;
     const n = sel.size;
     const all = n > 0 && n === chips.length;
+    root.classList.toggle('all-picked', all); // nothing left to move them around: no handles
     const act = (iconName, label, fn, { danger = false, always = false } = {}) =>
       h('button.sel-act' + (danger ? '.danger' : ''), { type: 'button', title: label, disabled: !always && !n, onclick: fn }, icon(iconName), h('span', {}, label));
     selBar.replaceChildren(
@@ -737,10 +744,25 @@ export function promptEditor(opts) {
   // ---------- long press a tag, then drag it (and the other picked tags) to a new place ----------
   const LIFT = 22; // the picked-up tag floats a little above the finger so it stays visible
   let rd = null;
+  let disposed = false; // set when the box is taken down; a press still under way on it then does nothing
 
-  function startReorder(el, p, lp) {
-    const wrap = el.parentElement;
-    if (rd || !wrap) return false;
+  /** The tag element on screen now for el: el itself, or the one that took its place in a redraw. */
+  function liveChip(el) {
+    if (disposed) return null; // this box was taken down (and maybe replaced) while the tag was held
+    if (el.isConnected) return el;
+    const now = body.querySelector(`:scope > .chips > .chip[data-i="${el.dataset.i}"]`);
+    const text = (c) => c?.querySelector('.chip-main')?.textContent;
+    return now && text(now) === text(el) ? now : null;
+  }
+
+  function startReorder(el0, p, lp) {
+    if (rd) {
+      if (rd.lp.dragging) return false; // another finger is carrying tags
+      endReorder(false); // left over from a drag whose end never came
+    }
+    const el = liveChip(el0);
+    const wrap = el?.parentElement;
+    if (!wrap) return false;
     const i = Number(el.dataset.i);
     if (sel && !sel.has(i)) {
       sel.add(i);
@@ -749,8 +771,9 @@ export function promptEditor(opts) {
     const group = sel ? picked() : [i];
     if (group.length >= chips.length) {
       // nothing else to move around: a long press just starts picking
-      if (!sel) enterSelect([i]);
-      return false;
+      if (sel) return false;
+      enterSelect([i]);
+      return null;
     }
     const r = el.getBoundingClientRect();
     if (group.length > 1) el.append(h('span.chip-count', {}, String(group.length)));
@@ -776,6 +799,7 @@ export function promptEditor(opts) {
       lockUntil: 0,
       raf: 0,
       release: pushBack(() => lp.cancel()),
+      lp,
       i,
       group,
       sx: p.x,
@@ -879,15 +903,37 @@ export function promptEditor(opts) {
     rd = null;
     el.classList.remove('chip-placeholder');
     root.classList.remove('reordering');
-    // held, then let go without moving: start picking with this tag
-    if (dropped && !moved) return sel ? renderBody() : enterSelect([i]);
+    if (disposed) return;
+    if (!el.isConnected) return renderBody();
     const order = [];
     for (const c of wrap.querySelectorAll(':scope > .chip')) {
       if (c === el) order.push(...group);
       else if (!c.classList.contains('chip-gone')) order.push(Number(c.dataset.i));
     }
-    if (!dropped || !el.isConnected || order.length !== chips.length || order.every((v, k) => v === k)) return renderBody();
+    // held, then let go without moving: start picking with this tag
+    if (dropped && !moved) {
+      unfold(wrap, el);
+      if (!sel) enterSelect([i]);
+      return;
+    }
+    // cancelled, or nothing changed: put the tags back as they were. They stay the same elements, so a
+    // press that has already begun on one of them (the one that ended a lost drag) still works.
+    if (!dropped || order.length !== chips.length || order.every((v, k) => v === k)) return unfold(wrap, el);
     commitOrder(order);
+  }
+
+  /** Undoes what carrying a tag did to the row: the carried tag back in its place, the others shown again. */
+  function unfold(wrap, el) {
+    el.querySelector(':scope > .chip-count')?.remove();
+    const i = Number(el.dataset.i);
+    let next = null;
+    for (const c of wrap.querySelectorAll(':scope > .chip')) {
+      c.classList.remove('chip-gone');
+      c.style.transition = '';
+      c.style.transform = '';
+      if (!next && c !== el && Number(c.dataset.i) > i) next = c;
+    }
+    wrap.insertBefore(el, next || (addWrap?.parentNode === wrap ? addWrap : null));
   }
 
   // ---------- while picking: swipe sideways over the tags to pick (or unpick) a run of them ----------
@@ -946,9 +992,22 @@ export function promptEditor(opts) {
     return best;
   }
 
+  /** True when a first finger came down on the handle of a picked tag (its right end, see .chip-grip). */
+  const GRIP_W = 24;
+  function onGrip(chipEl, e) {
+    if (!sel || sw || e.isPrimary === false || !chipEl.classList.contains('picked') || root.classList.contains('all-picked')) return false;
+    const r = chipEl.getBoundingClientRect();
+    return e.clientX >= r.right - GRIP_W && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2;
+  }
+
   function swipeStart(wrap, e) {
     if (!sel || rd || sw || e.button > 0 || e.isPrimary === false) return;
+    const c = e.target.closest?.('.chip');
+    if (c && onGrip(c, e)) return; // that carries the picked tags instead
     sw = { wrap, id: e.pointerId, x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, active: false };
+    // a tap or swipe on the tags is a press under way as well: redraws wait for it, and a new gesture
+    // (or leaving the app) ends it as a cancelled swipe would, if its own end never came
+    sw.done = holdPress(swipeStop); // (its end was lost: keep the picks the user saw)
     window.addEventListener('pointermove', swipeMove, true);
     window.addEventListener('pointerup', swipeEnd, true);
     window.addEventListener('pointercancel', swipeEnd, true);
@@ -1021,16 +1080,21 @@ export function promptEditor(opts) {
 
   function swipeStop() {
     if (!sw) return;
-    cancelAnimationFrame(sw.raf);
+    const { done, raf } = sw;
+    cancelAnimationFrame(raf);
     window.removeEventListener('pointermove', swipeMove, true);
     window.removeEventListener('pointerup', swipeEnd, true);
     window.removeEventListener('pointercancel', swipeEnd, true);
     root.classList.remove('swiping');
     sw = null;
+    done?.(); // last: it may run redraws that were waiting for this swipe
   }
 
   function renderBody() {
-    if (rd) return endReorder(false);
+    if (rd) {
+      endReorder(false);
+      if (rd) return; // could not be ended: another finger is still carrying tags
+    }
     renderHead();
     if (currentMode() === 'text') {
       if (sel) exitSelect({ quiet: true });
@@ -1100,11 +1164,26 @@ export function promptEditor(opts) {
         chip.kind === 'tag' && Math.abs(chip.weight - 1) > 0.001 ? h('span.chip-w', {}, fmtWeight(chip.weight)) : null,
         tr ? h('span.chip-sub', {}, tr) : null,
       );
-      const lp = longPress(el, {
-        onLong: (p) => startReorder(el, p, lp),
-        onMove: (x, y) => moveReorder(x, y),
-        onEnd: (x, y, dropped) => endReorder(dropped),
-      });
+      if (sel) {
+        // While picking, the picked tags move only by their handle, at once, without holding first.
+        // Anywhere else on a tag a swipe picks, so the two can no longer be mixed up. Where the finger
+        // came down decides, not which element was hit: the browser moves a touch onto a small target
+        // nearby, which would make the handle steal taps and swipes meant for the tag.
+        el.append(h('span.chip-grip', { 'aria-hidden': 'true' }));
+        const gp = longPress(el, {
+          delay: 0,
+          accept: (e) => onGrip(el, e),
+          onLong: (p) => (sel?.has(i) ? startReorder(el, p, gp) : false),
+          onMove: (x, y) => moveReorder(x, y),
+          onEnd: (x, y, dropped) => endReorder(dropped),
+        });
+      } else {
+        const lp = longPress(el, {
+          onLong: (p) => startReorder(el, p, lp),
+          onMove: (x, y) => moveReorder(x, y),
+          onEnd: (x, y, dropped) => endReorder(dropped),
+        });
+      }
       wrap.insertBefore(el, addWrap);
     });
     addInput.placeholder = chips.length ? '添加…' : opts.placeholder || '输入英文 Tag 或中文搜索';
@@ -1156,9 +1235,14 @@ export function promptEditor(opts) {
       if (/[,，]\s*$/.test(add.value) && add.value.replace(/[,，\s]/g, '')) addText(add.value);
     });
     add.addEventListener('blur', () => {
-      setTimeout(() => {
-        if (add.isConnected && add.value.trim() && document.activeElement !== add) addText(add.value);
-      }, 200);
+      // pressing a tag is what often takes the focus away: commit (and redraw the tags) only after that press
+      setTimeout(
+        () =>
+          afterPress(() => {
+            if (!disposed && add.isConnected && add.value.trim() && document.activeElement !== add) addText(add.value);
+          }),
+        200,
+      );
     });
     addWrap = h('div.chip-add', {}, add, list);
     return addWrap;
@@ -1173,10 +1257,12 @@ export function promptEditor(opts) {
 
   // re-render only when something this box shows has changed
   let seen = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}|${state.settings.danbooru}`;
+  // a lookup can come back while a tag is held: redraw once the finger is done with it
+  const redrawForLookup = () => {
+    if (!disposed && !rd && currentMode() === 'chips') renderBody();
+  };
   const offs = [
-    on('danbooru', () => {
-      if (!rd && currentMode() === 'chips') renderBody();
-    }),
+    on('danbooru', () => afterPress(redrawForLookup)),
     on('settings', () => {
       const now = `${state.settings.promptMode}|${state.settings.showTranslation}|${state.settings.tagColors}|${state.settings.danbooru}`;
       if (now === seen) return;
@@ -1189,8 +1275,11 @@ export function promptEditor(opts) {
   renderBody();
   root.refresh = refresh;
   root.dispose = () => {
+    disposed = true;
     offs.forEach((f) => f());
+    rd?.lp.cancel(); // ends the drag in longPress too, so nothing goes on waiting for that finger
     if (rd) endReorder(false);
+    swipeStop();
     exitSelect({ quiet: true });
   };
   return root;

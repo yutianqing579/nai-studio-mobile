@@ -645,6 +645,35 @@ i[class*=' ri-'] {
 .chip.chip-gone {
   display: none;
 }
+/* while picking, picked tags move by the handle on their right (⠿); every tag keeps room for it so
+   picking one does not shift the rows under the finger */
+.prompt-editor.selecting .chips > .chip {
+  padding-right: 24px;
+}
+.chip-grip {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0 10px 10px 0;
+  color: var(--accent);
+  pointer-events: none; /* the tag decides by where the finger lands (see onGrip in editor.js) */
+}
+.chip-grip::before {
+  content: '';
+  width: 8px;
+  height: 14px;
+  background: radial-gradient(circle, currentColor 1.4px, transparent 1.8px) 0 0 / 4px 4.67px;
+}
+.chip:not(.picked) > .chip-grip,
+.prompt-editor.all-picked .chip-grip,
+.prompt-editor.swiping .chip-grip {
+  visibility: hidden;
+}
 .chip-count {
   position: absolute;
   top: -9px;

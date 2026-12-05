@@ -1,5 +1,5 @@
 // Image library: grid, search, filters, collections, details and actions.
-import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider, longPress, fill } from './ui.js';
+import { h, icon, iconBtn, btn, sheet, toast, choose, confirmDialog, promptDialog, pushBack, timeText, masonry, slider, longPress, afterPress, fill } from './ui.js';
 import * as store from './store.js';
 import { state, on, emit, saveSettings } from './store.js';
 import { MODELS, DIRECTOR_TOOLS, EMOTIONS } from './models.js';
@@ -164,11 +164,38 @@ export function libraryView() {
     }
   }
 
-  function setSelecting(v) {
+  function paintTileSelection(tile) {
+    const checked = selecting && selected.has(tile.dataset.id);
+    tile.classList.toggle('selected', checked);
+    const mark = tile.querySelector('.tile-check');
+    if (!selecting) {
+      mark?.remove();
+      return;
+    }
+    const name = checked ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line';
+    if (mark) mark.firstElementChild.className = name;
+    else tile.append(h('span.tile-check', {}, icon(name)));
+  }
+
+  function setSelecting(v, firstId) {
     selecting = v;
     selected.clear();
+    if (v && firstId !== undefined) selected.add(firstId);
     renderHeader();
-    renderGrid();
+    grid.querySelectorAll('.tile').forEach(paintTileSelection);
+    renderSelBar();
+  }
+
+  function currentTile(id) {
+    return grid.querySelector(`.tile[data-id="${CSS.escape(id)}"]`);
+  }
+
+  function toggleTile(id) {
+    const tile = currentTile(id);
+    if (!tile) return false;
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
+    paintTileSelection(tile);
     renderSelBar();
   }
 
@@ -260,7 +287,9 @@ export function libraryView() {
           : total
             ? `${list.length} 张`
             : '';
-    if (!list.length && !filter.query && filter.view === 'all') {
+    const empty = !list.length && !filter.query && filter.view === 'all';
+    if (!append || empty) grid.querySelectorAll('.tile img').forEach((img) => io.unobserve(img));
+    if (empty) {
       wall.message(
         h('div.empty', {}, icon('ri-gallery-line'), h('div', {}, '图库还是空的'), h('div.help', {}, '生成的图会自动存到这里，也可以导入 NovelAI 的 PNG 原图读出提示词。'), btn('导入图片', importImages, { iconName: 'ri-upload-2-line', cls: 'ghost' })),
       );
@@ -281,52 +310,80 @@ export function libraryView() {
     const im = h('img', { alt: '', 'data-id': img.id, draggable: false }); // otherwise WebView's long press drags the picture
     io.observe(im);
     const el = h(
-      'button.tile' + (selected.has(img.id) ? '.selected' : '') + (shouldBlur(img) ? '.blurred' : ''),
-      { type: 'button', style: { aspectRatio: `${img.width || 1} / ${img.height || 1}` } },
+      'button.tile' + (shouldBlur(img) ? '.blurred' : ''),
+      { type: 'button', 'data-id': img.id, style: { aspectRatio: `${img.width || 1} / ${img.height || 1}` } },
       im,
       shouldBlur(img) ? h('span.tile-blur', {}, icon('ri-eye-off-line')) : null,
       img.favorite ? h('span.tile-fav', {}, icon('ri-heart-3-fill')) : null,
       !img.hasMeta ? h('span.tile-badge', {}, '无信息') : null,
-      selecting ? h('span.tile-check', {}, icon(selected.has(img.id) ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line')) : null,
     );
-    const toggleTile = () => {
-      if (selected.has(img.id)) selected.delete(img.id);
-      else selected.add(img.id);
-      el.classList.toggle('selected', selected.has(img.id));
-      el.querySelector('.tile-check')?.replaceChildren(icon(selected.has(img.id) ? 'ri-checkbox-circle-fill' : 'ri-checkbox-blank-circle-line'));
-      renderSelBar();
-    };
+    if (selecting) paintTileSelection(el);
     // long press: start picking with this image (or flip it when already picking)
     longPress(el, {
       onLong: () => {
-        if (selecting) return toggleTile();
-        setSelecting(true);
-        selected.add(img.id);
-        renderGrid();
-        renderSelBar();
+        if (selecting) return toggleTile(img.id);
+        if (!currentTile(img.id)) return false;
+        setSelecting(true, img.id);
       },
     });
     el.addEventListener('click', () => {
-      if (selecting) toggleTile();
+      if (selecting) toggleTile(img.id);
       else openDetail(img.id, list.map((x) => x.id));
     });
     return el;
   }
 
-  on('library', () => renderGrid());
-  on('blur', () => {
+  // A non-drag long press finishes before the pointer is released.
+  let tilePointer = null;
+  const pendingRedraws = new Set();
+  function flushRedraws() {
+    if (tilePointer !== null) return;
+    const redraws = [...pendingRedraws];
+    pendingRedraws.clear();
+    redraws.forEach((redraw) => redraw());
+  }
+  function finishTilePress() {
+    tilePointer = null;
+    // Let the release and its click finish on the same tile.
+    if (pendingRedraws.size) setTimeout(() => afterPress(flushRedraws), 0);
+  }
+  window.addEventListener('pointerdown', (e) => {
+    if (e.isPrimary === false) return;
+    const tile = e.target instanceof Element && e.target.closest('.tile');
+    if (e.button === 0 && tile && grid.contains(tile)) tilePointer = e.pointerId;
+    else finishTilePress();
+  }, true);
+  for (const event of ['pointerup', 'pointercancel']) {
+    window.addEventListener(event, (e) => {
+      if (e.pointerId === tilePointer) finishTilePress();
+    }, true);
+  }
+  window.addEventListener('blur', finishTilePress);
+  window.addEventListener('pagehide', finishTilePress);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) finishTilePress();
+  });
+
+  function onRedraw(event, redraw) {
+    on(event, () => {
+      pendingRedraws.add(redraw);
+      afterPress(flushRedraws);
+    });
+  }
+  onRedraw('library', renderGrid);
+  onRedraw('blur', () => {
     renderHeader();
     renderGrid();
   });
   let blurSeen = `${state.settings.nsfwBlur}|${state.settings.nsfwMode}|${(state.settings.nsfwWords || []).join()}`;
-  on('settings', () => {
+  onRedraw('settings', () => {
     const now = `${state.settings.nsfwBlur}|${state.settings.nsfwMode}|${(state.settings.nsfwWords || []).join()}`;
     if (now === blurSeen) return;
     blurSeen = now;
     renderHeader();
     renderGrid();
   });
-  on('collections', () => {
+  onRedraw('collections', () => {
     renderChips();
     renderGrid();
   });

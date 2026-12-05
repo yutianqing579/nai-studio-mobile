@@ -93,20 +93,24 @@ export function guardNextClick() {
   tapGuard = true;
   let timer = null;
   const ends = ['pointerup', 'touchend', 'mouseup'];
-  const done = () => {
+  const done = (e) => {
+    // only the last finger coming up ends the gesture, not a second finger lifting
+    if (e?.isPrimary === false || e?.touches?.length) return;
     ends.forEach((n) => window.removeEventListener(n, done, true));
     timer = setTimeout(clear, 400);
   };
+  // a new first finger is a new gesture; a second finger landing during this one is not
+  const onDown = (e) => e.isPrimary !== false && clear();
   const clear = () => {
     ends.forEach((n) => window.removeEventListener(n, done, true));
-    window.removeEventListener('pointerdown', clear, true);
+    window.removeEventListener('pointerdown', onDown, true);
     clearTimeout(timer);
     tapGuard = false;
     dropGuard = null;
   };
   dropGuard = clear;
   ends.forEach((n) => window.addEventListener(n, done, true));
-  window.addEventListener('pointerdown', clear, true); // a new press is a new gesture
+  window.addEventListener('pointerdown', onDown, true);
 }
 window.addEventListener(
   'click',
@@ -119,30 +123,125 @@ window.addEventListener(
   true,
 );
 
-export function longPress(el, { delay = 380, slop = 10, onLong, onMove, onEnd } = {}) {
+// Long presses under way (waiting for the hold, or dragging). Views that redraw on things happening in
+// the background (a lookup coming back, a new picture) wait for them with afterPress, so the element
+// under the finger is not swapped out mid-press: its long press would buzz and then find nothing.
+const pressing = new Set();
+let waiting = [];
+/** True while a long press is being held or dragged. */
+export function pressBusy() {
+  return pressing.size > 0;
+}
+/** Runs fn now, or once no long press is under way (the same fn queued twice runs once). */
+export function afterPress(fn) {
+  // with a run already scheduled (waiting not empty) fn joins it, so it is not run twice
+  if (!pressing.size && !waiting.length) return fn();
+  if (!waiting.includes(fn)) waiting.push(fn);
+}
+/**
+ * Counts a gesture that is not a longPress (a swipe over the tags) as a press under way, so redraws
+ * wait for it too. abandon() must end it; it is called when a new gesture starts or the app is left.
+ * Returns the function that says it is over.
+ */
+export function holdPress(abandon) {
+  const p = { abandon };
+  pressing.add(p);
+  return () => {
+    if (pressing.delete(p)) settle();
+  };
+}
+function settle() {
+  if (pressing.size || !waiting.length) return;
+  // after the event that ended the press, so its own handlers still see the elements they expect
+  setTimeout(() => {
+    if (pressing.size) return;
+    const list = waiting;
+    waiting = [];
+    for (const fn of list)
+      try {
+        fn();
+      } catch (e) {
+        console.error(e);
+      }
+  }, 0);
+}
+// A new first finger means every earlier press is over, even if its end never reached us (the system
+// took the touch, the app went to the background…). Without this a lost end left a drag running
+// forever, and from then on every long press buzzed but did nothing.
+window.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (e.isPrimary === false) return;
+    for (const p of [...pressing]) p.abandon();
+  },
+  true,
+);
+const abandonAll = () => [...pressing].forEach((p) => p.abandon());
+document.addEventListener('visibilitychange', () => document.hidden && abandonAll());
+window.addEventListener('blur', abandonAll);
+window.addEventListener('pagehide', abandonAll);
+
+/**
+ * onLong(p) runs when the hold is complete: return true to start a drag, false when there was nothing
+ * to do (then there is no buzz either), anything else when it did its thing.
+ * accept(pointerdownEvent), if given, says whether this press counts at all.
+ */
+export function longPress(el, { delay = 380, slop = 10, accept, onLong, onMove, onEnd } = {}) {
   let start = null;
   let timer = null;
   let armed = false;
   let dragging = false;
   let touchId = null;
   let last = { x: 0, y: 0 };
+  const me = { abandon: () => reset() };
+  // while the hold is still running the finger (or a mouse) may come up off el: that ends it too
+  const upAnywhere = (e) => {
+    if (!armed || !start || e.pointerId !== start.id) return;
+    disarm();
+    start = null;
+  };
+  const track = () => {
+    if (armed) window.addEventListener('pointerup', upAnywhere, true);
+    else window.removeEventListener('pointerup', upAnywhere, true);
+    if (armed || dragging) pressing.add(me);
+    else if (pressing.delete(me)) settle();
+  };
   const disarm = () => {
     armed = false;
     clearTimeout(timer);
     timer = null;
+    track();
   };
+  /** Ends whatever this press is doing: a waiting hold is dropped, a drag is cancelled. */
+  function reset() {
+    if (dragging) finish(false);
+    disarm();
+    start = null;
+    touchId = null;
+  }
 
   function fire() {
     if (!armed || !start) return;
-    disarm();
+    armed = false;
+    clearTimeout(timer);
+    timer = null;
     guardNextClick();
-    haptic();
-    const drag = onLong?.({ ...start }) === true && !!onMove;
+    let res;
+    try {
+      res = onLong?.({ ...start });
+    } catch (e) {
+      console.error(e);
+      res = false;
+    }
+    if (res !== false) haptic();
+    const drag = res === true && !!onMove;
     if (!drag) {
       start = null;
+      track();
       return;
     }
     dragging = true;
+    track();
     if (start.type !== 'touch') {
       window.addEventListener('pointermove', pMove, true);
       window.addEventListener('pointerup', pUp, true);
@@ -159,7 +258,12 @@ export function longPress(el, { delay = 380, slop = 10, onLong, onMove, onEnd } 
     if (p) last = { x: p.clientX, y: p.clientY };
     start = null;
     touchId = null;
-    onEnd?.(last.x, last.y, dropped);
+    track();
+    try {
+      onEnd?.(last.x, last.y, dropped);
+    } catch (e) {
+      console.error(e);
+    }
   }
   const pMove = (e) => {
     if (!start || e.pointerId !== start.id) return;
@@ -170,12 +274,17 @@ export function longPress(el, { delay = 380, slop = 10, onLong, onMove, onEnd } 
   const pCancel = (e) => start && e.pointerId === start.id && finish(false, e);
 
   el.addEventListener('pointerdown', (e) => {
-    if (e.button > 0 || dragging) return;
+    // a second finger does not start a long press of its own
+    if (e.button > 0 || e.isPrimary === false || dragging || (accept && !accept(e))) return;
     start = { x: e.clientX, y: e.clientY, id: e.pointerId, type: e.pointerType };
     last = { x: e.clientX, y: e.clientY };
-    disarm();
+    clearTimeout(timer);
     armed = true;
-    timer = setTimeout(fire, delay);
+    track();
+    // No hold wanted (a drag handle): start right away. A zero timer would not do: just after a touch
+    // starts the browser holds timers back for up to ~100 ms, and a quick tap would be over by then.
+    if (delay <= 0) fire();
+    else timer = setTimeout(fire, delay);
   });
   el.addEventListener('pointermove', (e) => {
     if (!armed || !start || e.pointerId !== start.id) return;
@@ -208,7 +317,8 @@ export function longPress(el, { delay = 380, slop = 10, onLong, onMove, onEnd } 
   el.addEventListener(
     'touchstart',
     (e) => {
-      if (!dragging && e.touches.length === 1) touchId = e.changedTouches[0].identifier;
+      // (a drag that starts at once is already on when its touchstart comes)
+      if (e.touches.length === 1 && (!dragging || touchId === null)) touchId = e.changedTouches[0].identifier;
     },
     { passive: true },
   );
@@ -232,10 +342,12 @@ export function longPress(el, { delay = 380, slop = 10, onLong, onMove, onEnd } 
   });
   el.addEventListener('touchcancel', (e) => {
     if (!dragging || start?.type !== 'touch') return;
-    finish(false, ourTouch(e.changedTouches));
+    // only our finger's cancel ends the drag, not another finger's
+    const t = ourTouch(e.changedTouches);
+    if (t || touchId === null) finish(false, t);
   });
 
-  return { cancel: () => finish(false), get dragging() { return dragging; } };
+  return { cancel: reset, get dragging() { return dragging; }, get busy() { return armed || dragging; } };
 }
 
 /** The nearest ancestor that scrolls vertically (or the page). */

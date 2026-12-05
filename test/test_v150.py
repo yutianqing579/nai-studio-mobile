@@ -154,11 +154,14 @@ def run(page):
         page.wait_for_timeout(180)
 
     def drag_to(name, dst, *, before=True, ed=None, mid=None):
-        sx, sy = center(chip(name, ed).bounding_box())
+        """Outside picking: hold a tag, then drag it. While picking (1.7.4): drag a picked tag by its handle."""
+        cb = chip(name, ed).bounding_box()
+        picking = bar().count() > 0
+        sx, sy = (cb['x'] + cb['width'] - 10, cb['y'] + cb['height'] / 2) if picking else center(cb)
         b = chip(dst, ed).bounding_box()
         tx = b['x'] + (4 if before else b['width'] - 4)
         ty = b['y'] + b['height'] / 2 + 22  # the carried copy floats 22 px above the finger
-        touch.hold(sx, sy, 0.55)
+        touch.hold(sx, sy, 0.06 if picking else 0.55)
         touch.glide(sx, sy, tx, ty, 14)
         time.sleep(0.15)
         if mid:
@@ -302,13 +305,31 @@ def run(page):
     page.wait_for_timeout(200)
     check('the back button ends picking', bar().count() == 0 and base().locator('.chip-check').count() == 0)
 
-    # ---- in picking mode: long press picks, long press + drag brings an unpicked tag along ----
+    # ---- in picking mode (1.7.4): holding an unpicked tag carries nothing, handles carry the picked ones ----
     hold_release('alpha')
-    hold_release('epsilon')
-    check('long press while picking picks that tag too', picked() == ['alpha', 'epsilon'] and prompt() == 'beta, delta, zeta, alpha, gamma, epsilon, eta, theta', f'{picked()} {prompt()}')
-    drag_to('theta', 'beta', before=True)
-    check('dragging an unpicked tag takes the picked ones along', prompt() == 'alpha, epsilon, theta, beta, delta, zeta, gamma, eta', prompt())
-    check('… and it is picked now as well', picked() == ['alpha', 'epsilon', 'theta'], str(picked()))
+    tap('epsilon')
+    check('picking alpha and epsilon', picked() == ['alpha', 'epsilon'] and prompt() == 'beta, delta, zeta, alpha, gamma, epsilon, eta, theta', f'{picked()} {prompt()}')
+    sx, sy = center(chip('theta').bounding_box())
+    tb = chip('beta').bounding_box()
+    touch.hold(sx, sy, 0.55)
+    touch.glide(sx, sy, tb['x'] + 4, tb['y'] + tb['height'] / 2 + 22, 14)
+    time.sleep(0.15)
+    ghosts = page.locator('.chip-ghost').count()
+    touch.up()
+    page.wait_for_timeout(250)
+    check('holding an unpicked tag, then dragging, carries nothing', ghosts == 0 and prompt() == 'beta, delta, zeta, alpha, gamma, epsilon, eta, theta', f'{ghosts} {prompt()}')
+    # (that sideways drag was a swipe and picked a run; start over with alpha and epsilon.
+    #  Not tapping by name here: has_text matches 'eta' inside 'beta' and 'theta'.)
+    if act('全不选').count() == 0:
+        act('全选').click()
+        page.wait_for_timeout(150)
+    act('全不选').click()
+    page.wait_for_timeout(150)
+    tap('alpha')
+    tap('epsilon')
+    drag_to('epsilon', 'beta', before=True)
+    check('a handle carries the picked tags', prompt() == 'alpha, epsilon, beta, delta, zeta, gamma, eta, theta', prompt())
+    check('… and they stay picked', picked() == ['alpha', 'epsilon'], str(picked()))
     page.evaluate('window.__onBack()')
     page.wait_for_timeout(200)
 

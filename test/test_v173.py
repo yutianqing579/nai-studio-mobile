@@ -1,6 +1,7 @@
 """v1.7.3 checks: while picking tags, a sideways swipe over them picks (or unpicks) a run of tags,
-like picking photos in a phone gallery. Up and down still scroll, holding still still drags the picked
-tags, and a tap still picks one. Touch input is real CDP touch events."""
+like picking photos in a phone gallery. Up and down still scroll, and a tap still picks one. Since 1.7.4
+the picked tags move only by the handle on their right (at once, no holding); holding a tag's body
+carries nothing. Touch input is real CDP touch events."""
 import json, threading, http.server, socketserver, functools, os, time
 from playwright.sync_api import sync_playwright
 
@@ -275,6 +276,16 @@ def run(page):
     touch.path([pt('w01', 0.3), pt('w02', 0.7)])
     page.wait_for_timeout(250)
     check('w01 and w02 picked by a swipe', picked() == ['w01', 'w02'], str(picked()))
+    # 1.7.4: holding a tag's body no longer carries anything; only the handle of a picked tag does
+    grip = lambda name: chip(name).locator('.chip-grip')
+    grip_shown = lambda name: grip(name).evaluate("g => getComputedStyle(g).visibility === 'visible'")
+    check('picked tags show a drag handle', grip_shown('w01') and grip_shown('w02'))
+    check('… unpicked tags do not', not grip_shown('w03'))
+    widths = lambda: [round(b['width']) for b in (chip(n).bounding_box() for n in ('w03', 'w04'))]
+    w_before = widths()
+    tap('w03')
+    check('picking a tag does not change tag widths (no rows shifting)', widths() == w_before, f'{w_before} -> {widths()}')
+    tap('w03')
     sx, sy = pt('w02')
     eb = chip('w06').bounding_box()
     seen = {}
@@ -282,14 +293,36 @@ def run(page):
     time.sleep(0.55)
     touch.glide(sx, sy, eb['x'] + eb['width'] - 4, eb['y'] + eb['height'] / 2 + 22, 14)
     time.sleep(0.15)
-    seen['ghost'] = page.locator('.chip-ghost.stack').count()
-    seen['picked'] = picked()
+    seen['ghost'] = page.locator('.chip-ghost').count()
     touch.up()
     page.wait_for_timeout(300)
-    check('holding still then moving carries the picked tags (no swipe picking)', seen.get('ghost') == 1, str(seen))
+    check('holding a tag still, then moving, carries nothing', seen.get('ghost') == 0 and prompt() == ', '.join(W), f'{seen} {prompt()[:40]}')
+    clear_picks()
+    touch.path([pt('w01', 0.3), pt('w02', 0.7)])
+    page.wait_for_timeout(250)
+    gb = grip('w02').bounding_box()
+    gx, gy = gb['x'] + gb['width'] / 2, gb['y'] + gb['height'] / 2
+    eb = chip('w06').bounding_box()
+    touch.down(gx, gy)
+    time.sleep(0.06)  # no holding: the handle picks the tags up at once
+    touch.glide(gx, gy, eb['x'] + eb['width'] - 4, eb['y'] + eb['height'] / 2 + 22, 14)
+    time.sleep(0.15)
+    seen = {'ghost': page.locator('.chip-ghost.stack').count(), 'picked': sorted(picked())}
+    touch.up()
+    page.wait_for_timeout(300)
+    check('dragging a handle at once carries the picked tags (no swipe picking)', seen.get('ghost') == 1 and seen['picked'] == ['w01', 'w02'], str(seen))
     order = [t.strip() for t in prompt().split(',')]
     check('… and drops them there, together', order != W and order.index('w02') == order.index('w01') + 1 and order.index('w01') > 2, prompt()[:60])
     check('… still picked afterwards', picked() == ['w01', 'w02'], str(picked()))
+    gb = grip('w01').bounding_box()
+    before = prompt()
+    touch.tap(gb['x'] + gb['width'] / 2, gb['y'] + gb['height'] / 2)
+    page.wait_for_timeout(300)
+    check('a tap on a handle neither unpicks the tag nor moves it', picked() == ['w01', 'w02'] and prompt() == before and page.locator('.chip-ghost').count() == 0, f'{picked()} {prompt()[:40]}')
+    act('全选').click()
+    page.wait_for_timeout(150)
+    check('with every tag picked there is nothing to move: no handles', not grip_shown('w01'))
+    clear_picks()
 
     # ---- a cancelled swipe leaves the picks as they were ----
     clear_picks()
