@@ -762,11 +762,20 @@ export function masonry(container, { minColumn = 165, maxColumns = 5 } = {}) {
     get count() {
       return count;
     },
+    dispose() {
+      clearTimeout(t);
+      window.removeEventListener('resize', onResize);
+      items.length = 0;
+      cols = [];
+      heights = [];
+      count = 0;
+    },
   };
   let t;
-  window.addEventListener('resize', () => {
+  const onResize = () => {
     clearTimeout(t);
     t = setTimeout(() => api.relayout(), 150);
-  });
+  };
+  window.addEventListener('resize', onResize);
   return api;
 }

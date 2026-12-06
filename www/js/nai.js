@@ -208,23 +208,47 @@ export function extractImages(res, relay = false) {
   }
   const head = new TextDecoder().decode(b.subarray(0, 16));
   if ((res.contentType || '').includes('event-stream') || /^(data:|event:|:)/.test(head)) {
-    const text = new TextDecoder().decode(b).replace(/\r\n/g, '\n');
+    const decoder = new TextDecoder();
     let final = null;
-    for (const frame of text.split('\n\n')) {
-      const lines = frame.split('\n');
-      const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
-      if (!data || data === '[DONE]') continue;
+    const frame = (start, end) => {
+      const text = decoder.decode(b.subarray(start, end));
+      const parts = [];
+      let event;
+      for (let p = 0; p < text.length; ) {
+        let q = text.indexOf('\n', p);
+        if (q < 0) q = text.length;
+        const line = text.slice(p, q > p && text[q - 1] === '\r' ? q - 1 : q);
+        if (line.startsWith('data:')) parts.push(line.slice(5).trimStart());
+        else if (event === undefined && line.startsWith('event:')) event = line.slice(6).trim();
+        p = q + 1;
+      }
+      const data = parts.length === 1 ? parts[0] : parts.join('\n');
+      if (!data || data === '[DONE]') return;
       let value;
       try {
         value = JSON.parse(data);
       } catch {
-        continue;
+        return;
       }
-      const type = value.event_type || lines.find((l) => l.startsWith('event:'))?.slice(6).trim();
+      const type = value.event_type || event;
       if (type === 'error') throw new ApiError(errorText(Number(value.status || value.status_code) || 500, value.message || '', relay), Number(value.status) || 500);
-      if (type === 'final' && value.image) final = b64Bytes(value.image);
+      if (type === 'final' && value.image) final = value.image;
+    };
+    // Scan byte boundaries: intermediate frames never require a full-response string or array.
+    let start = 0;
+    let lineStart = 0;
+    for (let p = 0; p < b.length; p++) {
+      if (b[p] !== 10) continue;
+      const end = p > lineStart && b[p - 1] === 13 ? p - 1 : p;
+      if (end === lineStart) {
+        frame(start, lineStart);
+        start = p + 1;
+      }
+      lineStart = p + 1;
     }
+    if (start < b.length) frame(start, b.length);
     if (!final) throw new ApiError('生成结果里没有图片');
+    final = b64Bytes(final);
     return isPng(final) ? [final] : extractImages({ body: final, contentType: '' }, relay);
   }
   if (b.length > 5 && ((b[4] >= 0x80 && b[4] <= 0x8f) || b[4] === 0xde || b[4] === 0xdf)) {
@@ -253,32 +277,54 @@ async function loadBitmap(blobOrBytes) {
   return createImageBitmap(blob);
 }
 
-function canvasPng(canvas) {
-  return new Promise((resolve) => canvas.toBlob(async (b) => resolve(new Uint8Array(await b.arrayBuffer())), 'image/png'));
+function releaseCanvas(c) {
+  if (c) c.width = c.height = 0;
+}
+
+async function canvasPng(canvas) {
+  try {
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new ApiError('图片太大，手机内存不够');
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    releaseCanvas(canvas);
+  }
 }
 
 /** Resizes to exactly width×height (fill). Flattens onto white for non-V5 models. */
 export async function prepareBaseImage(blob, width, height, model) {
-  const bmp = await loadBitmap(blob);
-  const c = new OffscreenCanvasOr(width, height);
-  const ctx = c.getContext('2d');
-  if (!model.startsWith('nai-diffusion-5-')) {
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, width, height);
+  let bmp, c;
+  try {
+    bmp = await loadBitmap(blob);
+    c = new OffscreenCanvasOr(width, height);
+    const ctx = c.getContext('2d');
+    if (!model.startsWith('nai-diffusion-5-')) {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, width, height);
+    }
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, width, height);
+    return bytesToBase64(await canvasPng(c));
+  } finally {
+    bmp?.close?.();
+    releaseCanvas(c);
   }
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bmp, 0, 0, width, height);
-  return bytesToBase64(await canvasPng(c));
 }
 
 export async function referenceImage(blob) {
-  const bmp = await loadBitmap(blob);
-  const c = new OffscreenCanvasOr(bmp.width, bmp.height);
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, c.width, c.height);
-  ctx.drawImage(bmp, 0, 0);
-  return bytesToBase64(await canvasPng(c));
+  let bmp, c;
+  try {
+    bmp = await loadBitmap(blob);
+    c = new OffscreenCanvasOr(bmp.width, bmp.height);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, 0, 0);
+    return bytesToBase64(await canvasPng(c));
+  } finally {
+    bmp?.close?.();
+    releaseCanvas(c);
+  }
 }
 
 // Official V5 reference buckets in ascending aspect ratio, mirrored around the square
@@ -297,35 +343,41 @@ export function v5Bucket(width, height) {
 }
 
 export async function preciseImage(blob, model = '') {
-  const bmp = await loadBitmap(blob);
-  if (model.startsWith('nai-diffusion-5-')) {
-    // V5: the nearest-ratio bucket, scaled to cover and centre-cropped; transparency is kept
-    const [w, h] = v5Bucket(bmp.width, bmp.height);
-    const c = new OffscreenCanvasOr(w, h);
+  let bmp, c;
+  try {
+    bmp = await loadBitmap(blob);
+    if (model.startsWith('nai-diffusion-5-')) {
+      // V5: the nearest-ratio bucket, scaled to cover and centre-cropped; transparency is kept
+      const [w, h] = v5Bucket(bmp.width, bmp.height);
+      c = new OffscreenCanvasOr(w, h);
+      const ctx = c.getContext('2d');
+      const s = Math.max(w / bmp.width, h / bmp.height);
+      const dw = Math.max(w, Math.round(bmp.width * s));
+      const dh = Math.max(h, Math.round(bmp.height * s));
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bmp, Math.floor((w - dw) / 2), Math.floor((h - dh) / 2), dw, dh);
+      return bytesToBase64(await canvasPng(c));
+    }
+    const ratio = bmp.width / bmp.height;
+    const [w, h] = [
+      [1024, 1536],
+      [1536, 1024],
+      [1472, 1472],
+    ].sort((a, b) => Math.abs(a[0] / a[1] - ratio) - Math.abs(b[0] / b[1] - ratio))[0];
+    c = new OffscreenCanvasOr(w, h);
     const ctx = c.getContext('2d');
-    const s = Math.max(w / bmp.width, h / bmp.height);
-    const dw = Math.max(w, Math.round(bmp.width * s));
-    const dh = Math.max(h, Math.round(bmp.height * s));
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, w, h);
+    const s = Math.min(w / bmp.width, h / bmp.height);
+    const dw = bmp.width * s;
+    const dh = bmp.height * s;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bmp, Math.floor((w - dw) / 2), Math.floor((h - dh) / 2), dw, dh);
+    ctx.drawImage(bmp, (w - dw) / 2, (h - dh) / 2, dw, dh);
     return bytesToBase64(await canvasPng(c));
+  } finally {
+    bmp?.close?.();
+    releaseCanvas(c);
   }
-  const ratio = bmp.width / bmp.height;
-  const [w, h] = [
-    [1024, 1536],
-    [1536, 1024],
-    [1472, 1472],
-  ].sort((a, b) => Math.abs(a[0] / a[1] - ratio) - Math.abs(b[0] / b[1] - ratio))[0];
-  const c = new OffscreenCanvasOr(w, h);
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, w, h);
-  const s = Math.min(w / bmp.width, h / bmp.height);
-  const dw = bmp.width * s;
-  const dh = bmp.height * s;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bmp, (w - dw) / 2, (h - dh) / 2, dw, dh);
-  return bytesToBase64(await canvasPng(c));
 }
 
 export function directorSize(width, height) {
@@ -347,15 +399,23 @@ function OffscreenCanvasOr(w, h) {
   return c;
 }
 
-export async function makeThumb(blob, max = 480) {
-  const bmp = await loadBitmap(blob);
-  const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
-  const c = OffscreenCanvasOr(Math.max(1, Math.round(bmp.width * s)), Math.max(1, Math.round(bmp.height * s)));
-  const ctx = c.getContext('2d');
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bmp, 0, 0, c.width, c.height);
-  const out = await new Promise((resolve) => c.toBlob(resolve, 'image/webp', 0.82));
-  return { thumb: out || (await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.85))), width: bmp.width, height: bmp.height };
+export async function makeThumb(blob, max = 384) {
+  let bmp, c;
+  try {
+    bmp = await loadBitmap(blob);
+    const { width, height } = bmp;
+    const s = Math.min(1, max / Math.max(width, height));
+    c = OffscreenCanvasOr(Math.max(1, Math.round(width * s)), Math.max(1, Math.round(height * s)));
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    const out = await new Promise((resolve) => c.toBlob(resolve, 'image/webp', 0.78));
+    const thumb = out?.type === 'image/webp' ? out : await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
+    return { thumb, width, height };
+  } finally {
+    bmp?.close?.();
+    releaseCanvas(c);
+  }
 }
 
 // ---------- requests ----------

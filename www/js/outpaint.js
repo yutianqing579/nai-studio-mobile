@@ -191,16 +191,18 @@ export async function openOutpaint(rec, onResult) {
 
   // ---------- closing ----------
   let closed = false;
+  let started = false;
   let release = pushBack(tryClose);
   function close() {
     if (closed) return;
     closed = true;
+    URL.revokeObjectURL(url);
+    if (!started) source.close?.();
     release();
     window.removeEventListener('resize', onResize);
     layer.classList.remove('open');
     setTimeout(() => {
       layer.remove();
-      URL.revokeObjectURL(url);
     }, 220);
   }
   async function tryClose() {
@@ -296,10 +298,12 @@ export async function openOutpaint(rec, onResult) {
   }
 
   function start(d) {
+    if (closed) return;
     const e = { ...edges };
     const m = currentMode();
     const grown = { width: W + e.left + e.right, height: H + e.top + e.bottom };
     const extra = { draft: { ...structuredClone(d), base: null, vibes: [], precise: [], ...fitSize(grown.width, grown.height), seedLocked: false }, picks: [] };
+    started = true;
     close();
     toast('开始扩图…');
     store
@@ -313,6 +317,7 @@ export async function openOutpaint(rec, onResult) {
         rec,
         extra,
       )
+      .finally(() => source.close?.())
       .then((last) => {
         toast('扩图完成，已存进图库');
         if (last) onResult?.(last);

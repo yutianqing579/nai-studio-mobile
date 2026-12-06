@@ -63,22 +63,24 @@ export function readPng(bytes) {
 const STEALTH_HEADER = 19; // 15 bytes of magic + 4 bytes of length (in bits)
 
 async function readStealth(bytes) {
+  let bmp, canvas;
   try {
-    const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }), {
+    bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }), {
       premultiplyAlpha: 'none',
       colorSpaceConversion: 'none',
     });
     const { width, height } = bmp;
     const capacity = Math.floor((width * height) / 8);
     if (capacity < STEALTH_HEADER) return null;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(bmp, 0, 0);
+    canvas = document.createElement('canvas');
     const read = (count) => {
       // bits run down each column, columns left to right
       const cols = Math.min(width, Math.ceil((count * 8) / height));
+      // Allocate only the columns needed, starting with the 19-byte header.
+      canvas.width = cols;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, 0, cols, height, 0, 0, cols, height);
       const data = ctx.getImageData(0, 0, cols, height).data;
       const out = new Uint8Array(count);
       for (let i = 0; i < count * 8; i++) {
@@ -100,6 +102,9 @@ async function readStealth(bytes) {
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
+  } finally {
+    bmp?.close?.();
+    if (canvas) canvas.width = canvas.height = 0;
   }
 }
 
@@ -321,12 +326,18 @@ export const isWebpBytes = (b) =>
  */
 export async function toPngBytes(bytes) {
   if (isPngBytes(bytes)) return bytes;
-  const bmp = await createImageBitmap(new Blob([bytes]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-  const c = document.createElement('canvas');
-  c.width = bmp.width;
-  c.height = bmp.height;
-  c.getContext('2d').drawImage(bmp, 0, 0);
-  const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
-  if (!blob) throw new Error('图片太大，手机内存不够');
-  return new Uint8Array(await blob.arrayBuffer());
+  let bmp, c;
+  try {
+    bmp = await createImageBitmap(new Blob([bytes]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    c = document.createElement('canvas');
+    c.width = bmp.width;
+    c.height = bmp.height;
+    c.getContext('2d').drawImage(bmp, 0, 0);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+    if (!blob) throw new Error('图片太大，手机内存不够');
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    bmp?.close?.();
+    if (c) c.width = c.height = 0;
+  }
 }

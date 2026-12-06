@@ -3,7 +3,7 @@ import { MODEL_KEY, storedEncoding } from './vibefile.js';
 import * as db from './db.js';
 import * as nai from './nai.js';
 import { DEFAULT_DRAFT, normalizeDraft, MODELS } from './models.js';
-import { readPngDeep, summaryFromMeta, searchTagsFromText, metaToDraft } from './png.js';
+import { readPngDeep, summaryFromMeta, metaToDraft } from './png.js';
 import { keepScreenOn, bytesToBase64 } from './native.js';
 import { rowToPng } from './storage.js';
 
@@ -79,7 +79,16 @@ export async function init() {
   // what was still waiting before the app closed comes back, paused until 继续
   const saved = await db.kvGet('queue', null);
   if (saved?.jobs?.length) {
-    state.queue = saved.jobs.map((j) => ({ ...j, draft: normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...j.draft }), status: j.status === 'held' ? 'held' : 'queued', error: '' }));
+    const batches = {};
+    for (const [k, d] of Object.entries(saved.batches || {})) {
+      batches[k] = normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...d });
+    }
+    state.queue = saved.jobs.map((j) => ({
+      ...j,
+      draft: batches[j.batch] || normalizeDraft({ ...structuredClone(DEFAULT_DRAFT), ...(j.draft || {}) }),
+      status: j.status === 'held' ? 'held' : 'queued',
+      error: '',
+    }));
     state.queuePaused = true;
   }
 }
@@ -116,7 +125,7 @@ const pendingThumbs = new Map();
 export async function blobs(id) {
   return db.get('blobs', id);
 }
-const URL_CACHE_MAX = 500;
+const URL_CACHE_MAX = 180;
 export function thumbUrl(id) {
   if (urlCache.has(id)) {
     const u = urlCache.get(id);
@@ -133,7 +142,7 @@ export function thumbUrl(id) {
     if (urlCache.size > URL_CACHE_MAX) {
       const [oldId, oldUrl] = urlCache.entries().next().value;
       urlCache.delete(oldId);
-      setTimeout(() => URL.revokeObjectURL(oldUrl), 30000);
+      setTimeout(() => URL.revokeObjectURL(oldUrl), 10000);
     }
     return url;
   }).finally(() => {
@@ -141,6 +150,27 @@ export function thumbUrl(id) {
   });
   pendingThumbs.set(id, pending);
   return pending;
+}
+export function evictThumbUrl(id) {
+  pendingThumbs.delete(id);
+  const u = urlCache.get(id);
+  if (u) {
+    urlCache.delete(id);
+    setTimeout(() => URL.revokeObjectURL(u), 3000);
+  }
+}
+export function trimMemory({ keep = 48 } = {}) {
+  const limit = Math.max(0, keep);
+  while (urlCache.size > limit) {
+    const [oldId, oldUrl] = urlCache.entries().next().value;
+    urlCache.delete(oldId);
+    if (limit === 0) URL.revokeObjectURL(oldUrl);
+    else setTimeout(() => URL.revokeObjectURL(oldUrl), 3000);
+  }
+  emit('memory:trim', { keep: limit });
+}
+if (typeof window !== 'undefined') {
+  window.__onTrimMemory = (level = 15) => trimMemory({ keep: level >= 40 ? 0 : 36 });
 }
 export async function fullUrl(id) {
   const b = await db.get('blobs', id);
@@ -185,7 +215,6 @@ export async function addImage(png, extra = {}) {
     favorite: false,
     trashed: false,
     collections: [],
-    tags: searchTagsFromText(sum.prompt, ...(sum.characters || [])),
     size: bytes.length,
   };
   await db.saveImage(record, blob, thumb);
@@ -289,15 +318,20 @@ export async function storeReference(blob) {
     id = 'ref_' + [...new Uint8Array(digest).slice(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('');
     const have = await db.get('blobs', id);
     if (have?.png) {
+      if (have.width && have.height) return { key: id, width: have.width, height: have.height };
       const bmp = await createImageBitmap(have.png);
-      return { key: id, width: bmp.width, height: bmp.height };
+      try {
+        return { key: id, width: bmp.width, height: bmp.height };
+      } finally {
+        bmp.close?.();
+      }
     }
   } catch {
     id = null;
   }
   id ||= db.uid('ref_');
   const { thumb, width, height } = await nai.makeThumb(blob, 320);
-  await db.put('blobs', { id, png: blob, thumb });
+  await db.put('blobs', { id, png: blob, thumb, width, height });
   return { key: id, width, height };
 }
 export async function referenceBlob(key) {
@@ -378,8 +412,8 @@ let currentAbort = null;
 const uid = (p) => p + Date.now().toString(36) + (++jobSeq).toString(36);
 const isPending = (j) => j.status === 'queued' || j.status === 'held';
 
-function newJob(draft, seed, batch, status = 'queued') {
-  return { id: uid('job'), batch, draft: structuredClone(draft), seed, status, error: '', createdAt: Date.now() };
+function newJob(draft, seed, batch, status = 'queued', shared = false) {
+  return { id: uid('job'), batch, draft: shared ? draft : structuredClone(draft), seed, status, error: '', createdAt: Date.now() };
 }
 
 let persistTimer;
@@ -387,15 +421,20 @@ function queueChanged() {
   emit('queue');
   clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
-    const jobs = state.queue.filter(isPending).map(({ id, batch, draft, seed, status, createdAt }) => ({ id, batch, draft, seed, status, createdAt }));
-    db.kvSet('queue', { jobs, paused: state.queuePaused });
+    const batches = {};
+    const jobs = state.queue.filter(isPending).map(({ id, batch, draft, seed, status, createdAt }) => {
+      if (batch && draft && !batches[batch]) batches[batch] = draft;
+      return { id, batch, ...(batch ? {} : { draft }), seed, status, createdAt };
+    });
+    db.kvSet('queue', { batches, jobs, paused: state.queuePaused });
   }, 250);
 }
 
 /** Adds count pictures as one batch. start: false pauses the queue first, so nothing goes out yet. */
 export function enqueue(draft, count, seedBase = null, { start = true } = {}) {
   const batch = uid('b');
-  const jobs = Array.from({ length: count }, () => newJob(draft, seedBase, batch));
+  const shared = structuredClone(draft);
+  const jobs = Array.from({ length: count }, () => newJob(shared, seedBase, batch, 'queued', true));
   state.queue.push(...jobs);
   if (!start) state.queuePaused = true;
   queueChanged();
@@ -407,11 +446,19 @@ export function enqueue(draft, count, seedBase = null, { start = true } = {}) {
 export function cancelQueued() {
   const waiting = state.queue.filter(isPending);
   const was = waiting.map((j) => j.status);
+  const drafts = waiting.map((j) => j.draft);
+  const positions = waiting.map((j) => state.queue.indexOf(j));
   for (const j of waiting) j.status = 'cancelled';
   currentAbort?.abort();
   queueChanged();
   return () => {
-    waiting.forEach((j, i) => j.status === 'cancelled' && (j.status = was[i]));
+    waiting.forEach((j, i) => {
+      if (j.status !== 'cancelled') return;
+      j.draft = drafts[i];
+      j.status = was[i];
+      // Finished-job trimming may have cleared or removed this cancelled job.
+      if (!state.queue.includes(j)) state.queue.splice(Math.min(positions[i], state.queue.length), 0, j);
+    });
     queueChanged();
     run();
   };
@@ -482,7 +529,8 @@ export function setBatchCount(id, n) {
   if (!sample) return;
   if (n > pending.length) {
     const status = pending.length && pending.every((j) => j.status === 'held') ? 'held' : 'queued';
-    const extra = Array.from({ length: n - pending.length }, () => newJob(sample.draft, sample.seed, id, status));
+    const shared = structuredClone(sample.draft);
+    const extra = Array.from({ length: n - pending.length }, () => newJob(shared, sample.seed, id, status, true));
     const last = pending.at(-1) || state.queue.findLast((j) => j.batch === id);
     state.queue.splice(state.queue.indexOf(last) + 1, 0, ...extra);
   } else {
@@ -523,10 +571,33 @@ export function retryJob(job) {
   return enqueue(job.draft, 1, job.seed ?? null, { start: !state.queuePaused });
 }
 
+function trimFinishedQueue(maxDone = 24) {
+  const liveBatches = new Set();
+  for (const j of state.queue) {
+    if (j.batch && (j.status === 'queued' || j.status === 'running' || j.status === 'held')) liveBatches.add(j.batch);
+  }
+  const removable = [];
+  const failedKeep = new Set(
+    state.queue.filter((j) => j.status === 'failed' && !j.dismissed && j.draft).slice(-5),
+  );
+  for (const j of state.queue) {
+    if (j.status === 'queued' || j.status === 'running' || j.status === 'held') continue;
+    if (j.batch && liveBatches.has(j.batch)) continue;
+    if (failedKeep.has(j)) continue;
+    if (j.status !== 'failed') j.draft = null;
+    removable.push(j);
+  }
+  if (removable.length > maxDone) {
+    const drop = new Set(removable.slice(0, removable.length - maxDone));
+    state.queue = state.queue.filter((j) => !drop.has(j));
+  }
+}
+
 async function run() {
   if (state.running) return;
   state.running = true;
   if (state.settings.keepAwake) keepScreenOn(true);
+  let generatedInRun = 0;
   try {
     while (true) {
       const job = state.queuePaused ? null : state.queue.find((j) => j.status === 'queued');
@@ -549,6 +620,7 @@ async function run() {
         job.imageId = record.id;
         setStage(record.id);
         emit('generated', record);
+        if (++generatedInRun % 15 === 0) trimMemory({ keep: 96 });
         if (state.subscription && !built.request.model.includes('pending')) refreshSubscriptionQuietly();
       } catch (e) {
         job.status = e.message === '已取消' ? 'cancelled' : 'failed';
@@ -558,18 +630,14 @@ async function run() {
         if (e.fatal && state.queue.some((j) => j.status === 'queued')) state.queuePaused = true;
       } finally {
         currentAbort = null;
+        trimFinishedQueue();
         queueChanged();
       }
     }
   } finally {
     state.running = false;
     keepScreenOn(false);
-    // keep only the latest 50 finished jobs
-    const finished = state.queue.filter((j) => !['queued', 'running', 'held'].includes(j.status));
-    if (finished.length > 50) {
-      const drop = new Set(finished.slice(0, finished.length - 50));
-      state.queue = state.queue.filter((j) => !drop.has(j));
-    }
+    trimFinishedQueue();
     queueChanged();
   }
 }
@@ -609,6 +677,7 @@ export async function runOperation(label, fn, parent, extra = {}) {
     throw e;
   } finally {
     if (!state.running) keepScreenOn(false);
+    trimFinishedQueue();
     emit('queue');
   }
 }

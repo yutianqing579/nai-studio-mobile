@@ -124,6 +124,7 @@ export async function openInpaint(rec, onResult) {
   let base = { left: 0, top: 0, width: 0, height: 0 };
   const view = { s: 1, x: 0, y: 0 };
   function fit() {
+    if (closed) return;
     const r = stage.getBoundingClientRect();
     const scale = Math.min((r.width - 16) / source.width, (r.height - 16) / source.height);
     base = { width: source.width * scale, height: source.height * scale };
@@ -223,16 +224,20 @@ export async function openInpaint(rec, onResult) {
 
   // ---------- closing ----------
   let closed = false;
+  let started = false;
   let release = pushBack(tryClose);
   function close() {
     if (closed) return;
     closed = true;
+    clearTimeout(cursorTimer);
+    mask.width = mask.height = 0;
+    URL.revokeObjectURL(url);
+    if (!started) source.close?.();
     release();
     window.removeEventListener('resize', onResize);
     layer.classList.remove('open');
     setTimeout(() => {
       layer.remove();
-      URL.revokeObjectURL(url);
     }, 220);
   }
   async function tryClose() {
@@ -371,6 +376,7 @@ export async function openInpaint(rec, onResult) {
   }
 
   function start(d, strength) {
+    if (closed) return;
     // keep a private copy of the mask: the painter closes right away
     const frozen = document.createElement('canvas');
     frozen.width = mask.width;
@@ -378,6 +384,7 @@ export async function openInpaint(rec, onResult) {
     frozen.getContext('2d').drawImage(mask, 0, 0);
     const stored = { ...structuredClone(d), base: null, vibes: [], precise: [], ...fitSize(source.width, source.height), seedLocked: false };
     const extra = { draft: stored, picks: [] };
+    started = true;
     close();
     toast('开始局部重绘…');
     store
@@ -393,6 +400,10 @@ export async function openInpaint(rec, onResult) {
         rec,
         extra,
       )
+      .finally(() => {
+        source.close?.();
+        frozen.width = frozen.height = 0;
+      })
       .then((last) => {
         toast('局部重绘完成，已存进图库');
         if (last) onResult?.(last);

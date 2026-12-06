@@ -38,6 +38,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
@@ -310,6 +311,22 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (web != null && pageReady && level >= TRIM_MEMORY_RUNNING_LOW) {
+            js("window.__onTrimMemory && window.__onTrimMemory(" + level + ")");
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        if (web != null && pageReady) {
+            js("window.__onTrimMemory && window.__onTrimMemory(80)");
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         pool.shutdownNow();
         if (web != null) web.destroy();
@@ -401,11 +418,14 @@ public class MainActivity extends Activity {
                         }
                         if (body != null && !body.isEmpty()) {
                             conn.setDoOutput(true);
-                            byte[] bytes = body.getBytes("UTF-8");
-                            conn.setFixedLengthStreamingMode(bytes.length);
-                            OutputStream out = conn.getOutputStream();
-                            out.write(bytes);
-                            out.close();
+                            conn.setFixedLengthStreamingMode(utf8Length(body));
+                            OutputStreamWriter writer = new OutputStreamWriter(conn.getOutputStream(), "UTF-8");
+                            int step = 16384;
+                            for (int pos = 0, len = body.length(); pos < len; pos += step) {
+                                writer.write(body, pos, Math.min(step, len - pos));
+                            }
+                            writer.flush();
+                            writer.close();
                         }
                         int status = conn.getResponseCode();
                         InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
@@ -475,13 +495,23 @@ public class MainActivity extends Activity {
         /** Chunked writing for large files such as backups (saved to Download/NAI Studio). */
         @JavascriptInterface
         public String fileOpen(String handle, String name, String mime) {
+            return openPublicStream(handle, name, mime, false);
+        }
+
+        /** Chunked writing for large gallery images (saved to Pictures/NAI Studio). */
+        @JavascriptInterface
+        public String imageOpen(String handle, String name, String mime) {
+            return openPublicStream(handle, name, mime, true);
+        }
+
+        private String openPublicStream(String handle, String name, String mime, boolean picture) {
             if (needsLegacyPermission()) {
                 requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_PERMISSION);
                 return "permission";
             }
             try {
                 Uri[] uri = new Uri[1];
-                OutputStream out = createPublic(safeName(name), mime, false, uri);
+                OutputStream out = createPublic(safeName(name), mime == null || mime.isEmpty() ? (picture ? "image/png" : "application/octet-stream") : mime, picture, uri);
                 synchronized (openFiles) {
                     openFiles.put(handle, out);
                     openUris.put(handle, uri[0]);
@@ -524,6 +554,13 @@ public class MainActivity extends Activity {
                 }
                 return "ok";
             } catch (Throwable e) {
+                // A failed close/publish must not leave a partial file or IS_PENDING row behind.
+                if (uri != null) {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 29) getContentResolver().delete(uri, null, null);
+                        else if (uri.getPath() != null) new File(uri.getPath()).delete();
+                    } catch (Throwable ignored) { }
+                }
                 return "error: " + e.getMessage();
             }
         }
@@ -654,6 +691,20 @@ public class MainActivity extends Activity {
                 }
             });
         }
+    }
+
+    static long utf8Length(CharSequence s) {
+        long bytes = 0;
+        for (int i = 0, len = s.length(); i < len; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) bytes += 1;
+            else if (c < 0x800) bytes += 2;
+            else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                bytes += 4;
+                i++;
+            } else bytes += 3;
+        }
+        return bytes;
     }
 
     static String safeName(String name) {

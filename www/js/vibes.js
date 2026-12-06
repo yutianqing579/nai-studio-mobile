@@ -14,7 +14,7 @@ export const vibeEntries = () => state.materials.filter((m) => m.kind === 'vibe'
 export const vibeEntry = (id) => state.materials.find((m) => m.id === id && m.kind === 'vibe');
 
 async function thumbDataUrl(blob) {
-  const { thumb } = await nai.makeThumb(blob, 160);
+  const { thumb } = await nai.makeThumb(blob, 128);
   return `data:${thumb.type || 'image/jpeg'};base64,` + bytesToBase64(new Uint8Array(await thumb.arrayBuffer()));
 }
 

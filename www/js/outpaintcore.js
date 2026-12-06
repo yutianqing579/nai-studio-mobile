@@ -11,6 +11,10 @@ export const EDGES = ['left', 'right', 'top', 'bottom'];
 export const EMPTY = { left: 0, right: 0, top: 0, bottom: 0 };
 const OVERLAP = 8; // the mask reaches this far into the old picture so the seam is redrawn
 
+function releaseCanvas(c) {
+  if (c) c.width = c.height = 0;
+}
+
 /** How far one direction can grow in total: at most double the picture and at most 4096. */
 export const room = (base) => Math.max(0, Math.min(base * 2, LIMIT) - base);
 
@@ -84,21 +88,31 @@ function distance(x, y, prev, edges) {
 /** The canvas grown by `edges`, new area transparent. */
 export function expand(src, edges) {
   const c = makeCanvas(src.width + edges.left + edges.right, src.height + edges.top + edges.bottom);
-  c.getContext('2d').drawImage(src, edges.left, edges.top);
-  return c;
+  try {
+    c.getContext('2d').drawImage(src, edges.left, edges.top);
+    return c;
+  } catch (e) {
+    releaseCanvas(c);
+    throw e;
+  }
 }
 
 /** Full-size mask: the new area plus a thin band of the old picture along it. */
 export function outpaintMask(step) {
   const { canvas, prev, edges } = step;
   const m = makeCanvas(canvas.width, canvas.height);
-  const ctx = m.getContext('2d');
-  ctx.fillStyle = '#fff';
-  if (edges.left) ctx.fillRect(0, 0, edges.left + OVERLAP, canvas.height);
-  if (edges.right) ctx.fillRect(edges.left + prev.width - OVERLAP, 0, edges.right + OVERLAP, canvas.height);
-  if (edges.top) ctx.fillRect(0, 0, canvas.width, edges.top + OVERLAP);
-  if (edges.bottom) ctx.fillRect(0, edges.top + prev.height - OVERLAP, canvas.width, edges.bottom + OVERLAP);
-  return m;
+  try {
+    const ctx = m.getContext('2d');
+    ctx.fillStyle = '#fff';
+    if (edges.left) ctx.fillRect(0, 0, edges.left + OVERLAP, canvas.height);
+    if (edges.right) ctx.fillRect(edges.left + prev.width - OVERLAP, 0, edges.right + OVERLAP, canvas.height);
+    if (edges.top) ctx.fillRect(0, 0, canvas.width, edges.top + OVERLAP);
+    if (edges.bottom) ctx.fillRect(0, edges.top + prev.height - OVERLAP, canvas.width, edges.bottom + OVERLAP);
+    return m;
+  } catch (e) {
+    releaseCanvas(m);
+    throw e;
+  }
 }
 
 /** Character positions are relative to the original picture: move them into this step's region. */
@@ -112,44 +126,58 @@ function centerMapper(original, applied, rect) {
 
 export async function buildOutpaintStep(draft, helpers, canvasNow, original, step, { dryRun = false } = {}) {
   const grown = dryRun ? { width: step.canvas.width, height: step.canvas.height } : expand(canvasNow, step.edges);
-  const mask = dryRun ? null : outpaintMask(step);
-  // applied before this step (edges done so far, minus this one)
-  const before = { ...step.applied };
-  for (const e of EDGES) before[e] -= step.edges[e] || 0;
-  const offset = { left: before.left + step.edges.left, top: before.top + step.edges.top };
-  const built = await buildInpaint(draft, helpers, {
-    source: grown,
-    mask,
-    dryRun,
-    plan: { rect: step.rect, size: step.size, k: 1 },
-    transformCenter: centerMapper(original, offset, step.rect),
-  });
-  return { ...built, grown };
+  let mask;
+  try {
+    mask = dryRun ? null : outpaintMask(step);
+    // applied before this step (edges done so far, minus this one)
+    const before = { ...step.applied };
+    for (const e of EDGES) before[e] -= step.edges[e] || 0;
+    const offset = { left: before.left + step.edges.left, top: before.top + step.edges.top };
+    const built = await buildInpaint(draft, helpers, {
+      source: grown,
+      mask,
+      dryRun,
+      plan: { rect: step.rect, size: step.size, k: 1 },
+      transformCenter: centerMapper(original, offset, step.rect),
+    });
+    return { ...built, grown };
+  } catch (e) {
+    if (!dryRun) releaseCanvas(grown);
+    throw e;
+  } finally {
+    releaseCanvas(mask);
+  }
 }
 
 /** Blends a generated block into the grown canvas: new area fully, the old picture fading out over 8 px. */
 export async function compositeStep(grown, generated, step) {
-  const gen = await createImageBitmap(new Blob([generated], { type: 'image/png' }));
-  const { rect, prev, edges } = step;
-  const patch = makeCanvas(rect.width, rect.height);
-  const pctx = patch.getContext('2d');
-  pctx.imageSmoothingQuality = 'high';
-  pctx.drawImage(gen, 0, 0, rect.width, rect.height);
-  const pd = pctx.getImageData(0, 0, rect.width, rect.height).data;
-  const ctx = grown.getContext('2d');
-  const od = ctx.getImageData(rect.x, rect.y, rect.width, rect.height);
-  const o = od.data;
-  for (let y = 0; y < rect.height; y++)
-    for (let x = 0; x < rect.width; x++) {
-      const d = distance(x + rect.x, y + rect.y, prev, edges);
-      if (d >= OVERLAP) continue;
-      const w = d < 0 ? 1 : (OVERLAP - d) / (OVERLAP + 1);
-      const i = (y * rect.width + x) * 4;
-      for (let c = 0; c < 3; c++) o[i + c] = Math.round(o[i + c] * (1 - w) + pd[i + c] * w);
-      o[i + 3] = d < 0 ? 255 : Math.round(o[i + 3] * (1 - w) + 255 * w);
-    }
-  ctx.putImageData(od, rect.x, rect.y);
-  return grown;
+  let gen, patch;
+  try {
+    gen = await createImageBitmap(new Blob([generated], { type: 'image/png' }));
+    const { rect, prev, edges } = step;
+    patch = makeCanvas(rect.width, rect.height);
+    const pctx = patch.getContext('2d');
+    pctx.imageSmoothingQuality = 'high';
+    pctx.drawImage(gen, 0, 0, rect.width, rect.height);
+    const pd = pctx.getImageData(0, 0, rect.width, rect.height).data;
+    const ctx = grown.getContext('2d');
+    const od = ctx.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const o = od.data;
+    for (let y = 0; y < rect.height; y++)
+      for (let x = 0; x < rect.width; x++) {
+        const d = distance(x + rect.x, y + rect.y, prev, edges);
+        if (d >= OVERLAP) continue;
+        const w = d < 0 ? 1 : (OVERLAP - d) / (OVERLAP + 1);
+        const i = (y * rect.width + x) * 4;
+        for (let c = 0; c < 3; c++) o[i + c] = Math.round(o[i + c] * (1 - w) + pd[i + c] * w);
+        o[i + 3] = d < 0 ? 255 : Math.round(o[i + 3] * (1 - w) + 255 * w);
+      }
+    ctx.putImageData(od, rect.x, rect.y);
+    return grown;
+  } finally {
+    gen?.close?.();
+    releaseCanvas(patch);
+  }
 }
 
 /** Runs every step and returns the final PNG (with the last request's generation info). */
@@ -158,12 +186,18 @@ export async function runOutpaint(draft, helpers, source, edges, mode, generate,
   let canvas = source;
   let last = null;
   const picks = [];
-  for (let i = 0; i < steps.length; i++) {
-    onStep?.(i, steps.length);
-    const built = await buildOutpaintStep(draft, helpers, canvas, source, steps[i]);
-    picks.push(...(built.picks || []));
-    last = await generate(built.request);
-    canvas = await compositeStep(built.grown, last, steps[i]);
+  try {
+    for (let i = 0; i < steps.length; i++) {
+      onStep?.(i, steps.length);
+      const built = await buildOutpaintStep(draft, helpers, canvas, source, steps[i]);
+      if (canvas !== source) releaseCanvas(canvas);
+      canvas = built.grown;
+      picks.push(...(built.picks || []));
+      last = await generate(built.request);
+      await compositeStep(canvas, last, steps[i]);
+    }
+    return { png: copyTextChunks(last, await pngBytes(canvas)), picks };
+  } finally {
+    if (canvas !== source) releaseCanvas(canvas);
   }
-  return { png: copyTextChunks(last, await pngBytes(canvas)), picks };
 }

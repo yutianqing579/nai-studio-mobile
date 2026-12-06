@@ -74,6 +74,7 @@ async function boot() {
   // storage upkeep: once after start-up, and some time after each finished generation
   scheduleMaintenance(8000);
   on('generated', () => scheduleMaintenance(60000));
+  on('memory:trim', () => dict.releaseCaches());
 
   window.__onBack = () => {
     if (handleBack()) return true;

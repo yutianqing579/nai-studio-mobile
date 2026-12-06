@@ -50,6 +50,29 @@ export async function del(name, key) {
 export async function all(name) {
   return wrap((await store(name)).getAll());
 }
+
+/** Visits rows in one readonly transaction. fn must be synchronous; rows are not retained. */
+export async function forEach(name, fn) {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(name, 'readonly');
+    const req = tx.objectStore(name).openCursor();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || req.error);
+    tx.onabort = () => reject(tx.error || new Error('读取存储失败'));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      try {
+        fn(cursor.value, cursor.key);
+        cursor.continue();
+      } catch (e) {
+        tx.abort();
+        reject(e);
+      }
+    };
+  });
+}
 export async function clear(name) {
   return wrap((await store(name, 'readwrite')).clear());
 }
@@ -108,16 +131,44 @@ export async function keys(name) {
   return wrap((await store(name)).getAllKeys());
 }
 
-/** Replaces the stored image (after compression) and its record in one transaction. */
+/** Updates an existing image atomically; null row keeps its blobs. Never revives a deleted image. */
 export async function replaceImageData(record, row) {
   const db = await open();
   const tx = db.transaction(['images', 'blobs'], 'readwrite');
-  tx.objectStore('images').put(record);
-  tx.objectStore('blobs').put(row);
+  const images = tx.objectStore('images');
+  let saved = null;
+  images.get(record.id).onsuccess = (event) => {
+    if (!event.target.result) return;
+    images.put(record);
+    if (row) tx.objectStore('blobs').put(row);
+    saved = record;
+  };
   return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve(record);
+    tx.oncomplete = () => resolve(saved);
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error('存储空间不足或写入失败'));
+  });
+}
+
+/** Drops derived search tags without overwriting edits or recreating concurrently deleted rows. */
+export async function stripImageTags() {
+  const db = await open();
+  const tx = db.transaction('images', 'readwrite');
+  const req = tx.objectStore('images').openCursor();
+  req.onsuccess = () => {
+    const cursor = req.result;
+    if (!cursor) return;
+    const row = cursor.value;
+    if ('tags' in row) {
+      delete row.tags;
+      cursor.update(row);
+    }
+    cursor.continue();
+  };
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('更新存储失败'));
   });
 }
 

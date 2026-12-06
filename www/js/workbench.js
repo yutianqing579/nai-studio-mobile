@@ -122,23 +122,36 @@ export function workbenchView({ goto }) {
 
   // ---------- stage ----------
   let stageUrl = '';
+  let stageSeq = 0;
+  function revokeStageUrl() {
+    if (stageUrl) {
+      URL.revokeObjectURL(stageUrl);
+      stageUrl = '';
+    }
+  }
   async function renderStage() {
+    const ticket = ++stageSeq;
     const id = state.stageId;
     const rec = id && store.imageById(id);
     if (!rec || rec.trashed) {
+      revokeStageUrl();
       stage.replaceChildren(
         h('div.stage-empty', {}, icon('ri-quill-pen-line'), h('div', {}, '写好提示词，点下面的「生成」'), h('div.help', {}, '生成的图会自动存进图库')),
       );
       return;
     }
     const url = await store.fullUrl(id);
-    if (stageUrl) URL.revokeObjectURL(stageUrl);
+    if (ticket !== stageSeq) {
+      if (url) URL.revokeObjectURL(url);
+      return;
+    }
+    revokeStageUrl();
     stageUrl = url;
     stage.replaceChildren(
       h(
         'button.stage-img' + (shouldBlur(rec) ? '.blurred' : ''),
         { type: 'button', onclick: () => (shouldBlur(rec) ? revealOne(rec.id) : openDetail(id)), style: { aspectRatio: `${rec.width} / ${rec.height}` } },
-        h('img', { src: url, alt: '' }),
+        h('img', { src: url, alt: '', decoding: 'async' }),
         shouldBlur(rec) ? h('div.blur-cover', {}, icon('ri-eye-off-line'), h('span', {}, '点一下显示')) : null,
       ),
       h(
@@ -308,22 +321,42 @@ export function workbenchView({ goto }) {
   }
 
   // ---------- recent strip ----------
-  async function renderStrip() {
+  const stripNodes = new Map();
+  let stripFrame = 0;
+  function renderStripNow() {
+    stripFrame = 0;
     const recent = state.images.filter((i) => !i.trashed && i.source !== 'import').slice(0, 24);
     if (!recent.length) {
+      stripNodes.clear();
       strip.replaceChildren();
       return;
     }
-    const items = await Promise.all(
-      recent.map(async (r) =>
-        h(
-          'button.strip-item' + (r.id === state.stageId ? '.active' : '') + (shouldBlur(r) ? '.blurred' : ''),
-          { type: 'button', onclick: () => store.setStage(r.id) },
-          h('img', { src: await store.thumbUrl(r.id), alt: '', loading: 'lazy' }),
-        ),
-      ),
-    );
+    const keep = new Set(recent.map((r) => r.id));
+    for (const [id, node] of stripNodes) {
+      if (!keep.has(id)) {
+        node.querySelector('img')?.removeAttribute('src');
+        stripNodes.delete(id);
+      }
+    }
+    const items = recent.map((r) => {
+      let item = stripNodes.get(r.id);
+      if (!item) {
+        const im = h('img', { alt: '', loading: 'lazy', decoding: 'async' });
+        item = h('button.strip-item', { type: 'button', 'data-id': r.id, onclick: () => store.setStage(r.id) }, im);
+        stripNodes.set(r.id, item);
+      }
+      const im = item.querySelector('img');
+      store.thumbUrl(r.id).then((u) => {
+        if (u && stripNodes.get(r.id) === item && im.src !== u) im.src = u;
+      });
+      item.className = 'strip-item' + (r.id === state.stageId ? ' active' : '') + (shouldBlur(r) ? ' blurred' : '');
+      return item;
+    });
     strip.replaceChildren(...items);
+  }
+  function renderStrip() {
+    if (stripFrame) return;
+    stripFrame = requestAnimationFrame(renderStripNow);
   }
 
   // ---------- sections ----------
@@ -562,7 +595,7 @@ export function workbenchView({ goto }) {
   }
 
   function refRow(kind, ref, onEdit, onRemove) {
-    const img = h('img', { alt: '' });
+    const img = h('img', { alt: '', decoding: 'async' });
     const entry = ref.vibe ? vibeEntry(ref.vibe) : null;
     if (ref.key) store.thumbUrl(ref.key).then((u) => (img.src = u));
     else if (entry?.thumb) img.src = entry.thumb;
@@ -955,7 +988,7 @@ export function workbenchView({ goto }) {
   renderStrip();
   renderQueue();
 
-  return { el, addReference };
+  return { el, addReference, onShow: renderStrip };
 }
 
 /** Reads a PNG file and offers to load it into the workbench. */

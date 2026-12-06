@@ -10,7 +10,7 @@ import { saveLargeFile, pickFiles, openUrl, appVersion, isNative } from './nativ
 import { Zip, ZipPassThrough, Unzip, UnzipInflate, UnzipPassThrough, strToU8, strFromU8 } from '../lib/fflate.js';
 import { makeThumb } from './nai.js';
 import { DEFAULT_NSFW_TAGS, nsfwWords, normalizeNsfwWord } from './nsfw.js';
-import { referencedKeys } from './storage.js';
+import { referencedKeys, suspendCleanup } from './storage.js';
 import { listModels, chat, aiEndpoint } from './assist.js';
 import { usage as storageUsage, maintain, formatBytes } from './storage.js';
 
@@ -650,31 +650,40 @@ async function importBackup() {
   const toAdd = (m.images || []).filter((r) => !existing.has(r.id) && pngs.has(r.id));
   const ok = await confirmDialog(`备份里有 ${m.images?.length || 0} 张图，其中 ${toAdd.length} 张是新的；还有 ${m.materials?.length || 0} 个素材、${m.dictionary?.length || 0} 条词典修改。合并到当前数据？`, { title: '从备份恢复', ok: '合并' });
   if (!ok) return;
+  const resumeCleanup = suspendCleanup();
   let n = 0;
-  for (const r of toAdd) {
-    const png = pngs.get(r.id);
-    const { thumb } = await makeThumb(png);
-    // backups hold full PNGs; the storage policy may compress them again later
-    delete r.stored;
-    delete r.originalSize;
-    delete r.compressedAt;
-    delete r.noCompress;
-    r.size = png.size;
-    await db.saveImage(r, png, thumb);
-    n++;
-    if (n % 20 === 0) toast(`已恢复 ${n} / ${toAdd.length}`);
+  try {
+    for (const r of toAdd) {
+      const png = pngs.get(r.id);
+      const { thumb } = await makeThumb(png);
+      // backups hold full PNGs; the storage policy may compress them again later
+      delete r.stored;
+      delete r.originalSize;
+      delete r.compressedAt;
+      delete r.noCompress;
+      r.size = png.size;
+      await db.saveImage(r, png, thumb);
+      n++;
+      if (n % 20 === 0) toast(`已恢复 ${n} / ${toAdd.length}`);
+    }
+    for (const [key, blob] of refs) {
+      if ((await db.get('blobs', key))?.png) continue;
+      const { thumb } = await makeThumb(blob, 320);
+      await db.put('blobs', { id: key, png: blob, thumb });
+    }
+    for (const c of m.collections || []) if (!state.collections.some((x) => x.id === c.id)) await db.put('collections', c);
+    for (const mat of m.materials || []) if (!state.materials.some((x) => x.id === mat.id)) await db.put('materials', mat);
+    for (const e of m.dictionary || []) await dict.setUser(e.tag, e.cn, e.cat);
+  } finally {
+    try {
+      // Publish even a partial restore before orphan cleanup can run again.
+      await store.init();
+      emit('library', {});
+      emit('collections');
+      emit('materials');
+    } finally {
+      resumeCleanup();
+    }
   }
-  for (const [key, blob] of refs) {
-    if ((await db.get('blobs', key))?.png) continue;
-    const { thumb } = await makeThumb(blob, 320);
-    await db.put('blobs', { id: key, png: blob, thumb });
-  }
-  for (const c of m.collections || []) if (!state.collections.some((x) => x.id === c.id)) await db.put('collections', c);
-  for (const mat of m.materials || []) if (!state.materials.some((x) => x.id === mat.id)) await db.put('materials', mat);
-  for (const e of m.dictionary || []) await dict.setUser(e.tag, e.cn, e.cat);
-  await store.init();
-  emit('library', {});
-  emit('collections');
-  emit('materials');
   toast(`恢复完成：新增 ${n} 张图`);
 }

@@ -1,6 +1,6 @@
 // Themes: preset colour schemes, a custom background colour, an accent colour and a background picture.
 import * as db from './db.js';
-import { state } from './store.js';
+import { state, on } from './store.js';
 import { setBarColor } from './native.js';
 import { makeThumb } from './nai.js';
 
@@ -120,7 +120,23 @@ export function themeVars({ bg, dark, accent }) {
 // ---------- background picture ----------
 const BG_KEY = 'theme_bg';
 let bgUrl = '';
+let bgThumbUrl = '';
+let bgThumbPending = null;
 let bgLayer = null;
+
+function revokeBgUrls({ thumbOnly = false } = {}) {
+  bgThumbPending = null;
+  if (!thumbOnly && bgUrl) {
+    URL.revokeObjectURL(bgUrl);
+    bgUrl = '';
+  }
+  if (bgThumbUrl) {
+    URL.revokeObjectURL(bgThumbUrl);
+    bgThumbUrl = '';
+  }
+}
+
+on('memory:trim', () => revokeBgUrls({ thumbOnly: true }));
 
 function layer() {
   if (bgLayer) return bgLayer;
@@ -133,28 +149,43 @@ function layer() {
 
 /** Stores a picture (shrunk to at most 2000 px on the long edge) as the background. */
 export async function setBackgroundImage(file) {
-  const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
-  const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(bmp.width * scale));
-  c.height = Math.max(1, Math.round(bmp.height * scale));
-  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.86));
+  let bmp, c;
+  let blob;
+  try {
+    bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * scale));
+    c.height = Math.max(1, Math.round(bmp.height * scale));
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const webp = await new Promise((r) => c.toBlob(r, 'image/webp', 0.84));
+    blob = webp?.type === 'image/webp' ? webp : await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.86));
+  } finally {
+    bmp?.close?.();
+    if (c) c.width = c.height = 0;
+  }
   const { thumb } = await makeThumb(blob, 240);
   await db.put('blobs', { id: BG_KEY, png: blob, thumb });
-  if (bgUrl) URL.revokeObjectURL(bgUrl);
-  bgUrl = '';
+  revokeBgUrls();
 }
 
 export async function clearBackgroundImage() {
   await db.del('blobs', BG_KEY);
-  if (bgUrl) URL.revokeObjectURL(bgUrl);
-  bgUrl = '';
+  revokeBgUrls();
 }
 
 export async function backgroundThumbUrl() {
-  const row = await db.get('blobs', BG_KEY);
-  return row ? URL.createObjectURL(row.thumb || row.png) : '';
+  if (bgThumbUrl) return bgThumbUrl;
+  if (bgThumbPending) return bgThumbPending;
+  const pending = db.get('blobs', BG_KEY).then((row) => {
+    if (!row || bgThumbPending !== pending) return '';
+    bgThumbUrl = URL.createObjectURL(row.thumb || row.png);
+    return bgThumbUrl;
+  }).finally(() => {
+    if (bgThumbPending === pending) bgThumbPending = null;
+  });
+  bgThumbPending = pending;
+  return pending;
 }
 
 // ---------- apply ----------

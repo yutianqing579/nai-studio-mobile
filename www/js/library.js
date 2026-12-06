@@ -5,7 +5,7 @@ import { state, on, emit, saveSettings } from './store.js';
 import { MODELS, DIRECTOR_TOOLS, EMOTIONS } from './models.js';
 import * as dict from './dict.js';
 import { saveImage, share, copyText, pickFiles } from './native.js';
-import { toPngBytes } from './png.js';
+import { toPngBytes, searchTagsFromText } from './png.js';
 import * as nai from './nai.js';
 import { normTag } from './prompt.js';
 import { openInpaint } from './inpaint.js';
@@ -17,6 +17,29 @@ import { shouldBlur, revealingAll, setRevealAll, revealOne, nsfwHit } from './ns
 import { imageVibeRefs } from './vibes.js';
 
 const PAGE = 60;
+let searchCache = new WeakMap();
+on('memory:trim', () => {
+  searchCache = new WeakMap();
+});
+
+function searchEntry(img) {
+  const key = `${img.prompt || ''}\0${(img.characters || []).join('\0')}\0${img.name || ''}`;
+  let entry = searchCache.get(img);
+  if (!entry || entry.key !== key) {
+    entry = {
+      key,
+      hay: (img.prompt + ' ' + (img.characters || []).join(' ') + ' ' + (img.name || '')).toLowerCase(),
+      tags: Array.isArray(img.tags) ? img.tags : null,
+    };
+    searchCache.set(img, entry);
+  }
+  return entry;
+}
+
+function imageTags(img, entry) {
+  if (!entry.tags) entry.tags = searchTagsFromText(img.prompt, ...(img.characters || []));
+  return entry.tags;
+}
 
 function matches(img, filter) {
   if (filter.view === 'trash') {
@@ -29,18 +52,19 @@ function matches(img, filter) {
   if (filter.source === 'import' && img.source !== 'import') return false;
   const q = filter.query.trim();
   if (!q) return true;
+  const entry = searchEntry(img);
   const terms = q.split(/\s+/).filter(Boolean);
   return terms.every((term) => {
     const t = term.toLowerCase();
-    const hay = (img.prompt + ' ' + (img.characters || []).join(' ') + ' ' + (img.name || '')).toLowerCase();
-    if (hay.includes(t) || hay.includes(t.replace(/_/g, ' '))) return true;
+    if (entry.hay.includes(t) || entry.hay.includes(t.replace(/_/g, ' '))) return true;
+    const tags = imageTags(img, entry);
     if (/[㐀-鿿]/.test(term)) {
       const cache = filter._cn || (filter._cn = new Map());
       if (!cache.has(term)) cache.set(term, new Set(dict.tagsForChinese(term)));
       const set = cache.get(term);
-      return (img.tags || []).some((tag) => set.has(tag));
+      return tags.some((tag) => set.has(tag));
     }
-    return (img.tags || []).some((tag) => tag.includes(normTag(term)));
+    return tags.some((tag) => tag.includes(normTag(term)));
   });
 }
 
@@ -307,7 +331,7 @@ export function libraryView() {
   }
 
   function card(img) {
-    const im = h('img', { alt: '', 'data-id': img.id, draggable: false }); // otherwise WebView's long press drags the picture
+    const im = h('img', { alt: '', 'data-id': img.id, draggable: false, decoding: 'async' }); // otherwise WebView's long press drags the picture
     io.observe(im);
     const el = h(
       'button.tile' + (shouldBlur(img) ? '.blurred' : ''),
@@ -464,16 +488,22 @@ export async function openDetail(id, ids = null) {
   document.body.append(layer);
   requestAnimationFrame(() => layer.classList.add('open'));
   let url = '';
+  let renderSeq = 0;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
+    renderSeq++;
     release();
     off();
     layer.classList.remove('open');
     setTimeout(() => {
+      layer.querySelector('.detail-img')?.removeAttribute('src');
       layer.remove();
-      if (url) URL.revokeObjectURL(url);
+      if (url) {
+        URL.revokeObjectURL(url);
+        url = '';
+      }
     }, 220);
   };
   const release = pushBack(close);
@@ -489,8 +519,15 @@ export async function openDetail(id, ids = null) {
   };
 
   async function render() {
-    if (url) URL.revokeObjectURL(url);
-    url = await store.fullUrl(rec.id);
+    const ticket = ++renderSeq;
+    const nextUrl = await store.fullUrl(rec.id);
+    if (closed || ticket !== renderSeq) {
+      if (nextUrl) URL.revokeObjectURL(nextUrl);
+      return;
+    }
+    const prevUrl = url;
+    url = nextUrl;
+    if (prevUrl) URL.revokeObjectURL(prevUrl);
     const idx = order.indexOf(rec.id);
     const go = (d) => {
       const next = order[idx + d];
@@ -499,7 +536,7 @@ export async function openDetail(id, ids = null) {
         render();
       }
     };
-    const img = h('img.detail-img', { src: url, alt: '' });
+    const img = h('img.detail-img', { src: url, alt: '', decoding: 'async' });
     const blurred = shouldBlur(rec);
     const imgWrap = h(
       'div.detail-img-wrap' + (blurred ? '.blurred' : ''),
@@ -825,6 +862,7 @@ export function openViewer(src) {
   layer.addEventListener('pointercancel', up);
   const close = () => {
     release();
+    img.removeAttribute('src');
     layer.remove();
   };
   const release = pushBack(close);
@@ -837,15 +875,30 @@ export function pickFromLibrary(title = '从图库选') {
     const items = state.images.filter((i) => !i.trashed).sort((a, b) => b.createdAt - a.createdAt).slice(0, 300);
     const grid = h('div.grid.pick-grid');
     const wallPick = masonry(grid, { minColumn: 110 });
+    const idByImg = new WeakMap();
+    const pickIo = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        const im = e.target;
+        pickIo.unobserve(im);
+        const id = idByImg.get(im);
+        if (id) store.thumbUrl(id).then((u) => { if (u) im.src = u; });
+      }
+    }, { rootMargin: '300px' });
     const s = sheet({
       title,
       full: true,
       content: items.length ? grid : h('div.empty', {}, '图库是空的'),
-      onClose: () => resolve(picked),
+      onClose: () => {
+        pickIo.disconnect();
+        wallPick.dispose?.();
+        resolve(picked);
+      },
     });
     for (const img of items) {
-      const im = h('img', { alt: '', loading: 'lazy' });
-      store.thumbUrl(img.id).then((u) => (im.src = u));
+      const im = h('img', { alt: '', decoding: 'async' });
+      idByImg.set(im, img.id);
+      pickIo.observe(im);
       wallPick.add(
         h('button.tile' + (shouldBlur(img) ? '.blurred' : ''), {
           type: 'button',

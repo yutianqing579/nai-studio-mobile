@@ -13,10 +13,15 @@ export function makeCanvas(w, h) {
   c.height = h;
   return c;
 }
-export const pngBytes = (c) =>
-  new Promise((resolve, reject) =>
-    c.toBlob(async (b) => (b ? resolve(new Uint8Array(await b.arrayBuffer())) : reject(new ApiError('图片太大，手机内存不够'))), 'image/png'),
-  );
+export const pngBytes = async (c) => {
+  const b = await new Promise((resolve) => c.toBlob(resolve, 'image/png'));
+  if (!b) throw new ApiError('图片太大，手机内存不够');
+  return new Uint8Array(await b.arrayBuffer());
+};
+
+function releaseCanvas(c) {
+  if (c) c.width = c.height = 0;
+}
 
 /** Bounding box of the painted area (in mask-canvas pixels), or null when nothing is painted. */
 export function maskBounds(mask) {
@@ -42,34 +47,46 @@ function lowMask(mask, rect, k, size) {
   const w = Math.max(1, Math.floor(size.width / 8));
   const h = Math.max(1, Math.floor(size.height / 8));
   const c = makeCanvas(w, h);
-  const ctx = c.getContext('2d');
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(mask, rect.x * k, rect.y * k, rect.width * k, rect.height * k, 0, 0, w, h);
-  const data = ctx.getImageData(0, 0, w, h).data;
-  const low = new Uint8Array(w * h);
-  let any = false;
-  for (let i = 0; i < low.length; i++)
-    if (data[i * 4 + 3] > 127) {
-      low[i] = 255;
-      any = true;
-    }
-  if (!any) throw new ApiError('先涂上要重画的地方');
-  return { low, w, h };
+  try {
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(mask, rect.x * k, rect.y * k, rect.width * k, rect.height * k, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const low = new Uint8Array(w * h);
+    let any = false;
+    for (let i = 0; i < low.length; i++)
+      if (data[i * 4 + 3] > 127) {
+        low[i] = 255;
+        any = true;
+      }
+    if (!any) throw new ApiError('先涂上要重画的地方');
+    return { low, w, h };
+  } finally {
+    releaseCanvas(c);
+  }
 }
 
 function requestMask(low, w, h, size) {
   const small = makeCanvas(w, h);
-  const img = new ImageData(w, h);
-  for (let i = 0; i < low.length; i++) {
-    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = low[i];
-    img.data[i * 4 + 3] = 255;
+  let c;
+  try {
+    const img = new ImageData(w, h);
+    for (let i = 0; i < low.length; i++) {
+      img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = low[i];
+      img.data[i * 4 + 3] = 255;
+    }
+    small.getContext('2d').putImageData(img, 0, 0);
+    c = makeCanvas(size.width, size.height);
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(small, 0, 0, size.width, size.height);
+    return c;
+  } catch (e) {
+    releaseCanvas(c);
+    throw e;
+  } finally {
+    releaseCanvas(small);
   }
-  small.getContext('2d').putImageData(img, 0, 0);
-  const c = makeCanvas(size.width, size.height);
-  const ctx = c.getContext('2d');
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(small, 0, 0, size.width, size.height);
-  return c;
 }
 
 /** Works out the region and request size for the painted mask. */
@@ -122,16 +139,24 @@ export async function buildInpaint(draft, helpers, { source, mask, strength = 1,
       );
   if (!dryRun) {
     const crop = makeCanvas(size.width, size.height);
-    const ctx = crop.getContext('2d');
-    if (!request.model.startsWith('nai-diffusion-5-')) {
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(0, 0, size.width, size.height);
+    let maskCanvas;
+    try {
+      const ctx = crop.getContext('2d');
+      if (!request.model.startsWith('nai-diffusion-5-')) {
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, size.width, size.height);
+      }
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(source, rect.x, rect.y, rect.width, rect.height, 0, 0, size.width, size.height);
+      p.image = bytesToBase64(await pngBytes(crop));
+      releaseCanvas(crop);
+      const { low, w, h } = lowMask(mask, rect, k, size);
+      maskCanvas = requestMask(low, w, h, size);
+      p.mask = bytesToBase64(await pngBytes(maskCanvas));
+    } finally {
+      releaseCanvas(crop);
+      releaseCanvas(maskCanvas);
     }
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(source, rect.x, rect.y, rect.width, rect.height, 0, 0, size.width, size.height);
-    p.image = bytesToBase64(await pngBytes(crop));
-    const { low, w, h } = lowMask(mask, rect, k, size);
-    p.mask = bytesToBase64(await pngBytes(requestMask(low, w, h, size)));
   }
   return { ...built, rect, size, k };
 }
@@ -163,43 +188,51 @@ function blur(input, width, height, radius) {
 
 /** Blends the generated patch into the original with a feathered edge. Returns PNG bytes. */
 export async function compositeInpaint(source, generated, { rect, size, k }, mask) {
-  const gen = await createImageBitmap(new Blob([generated], { type: 'image/png' }));
-  const { low, w, h } = lowMask(mask, rect, k, size);
-  // grow the selection by four cells so the seam sits outside what was painted
-  const grown = new Uint8Array(low.length);
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      let hit = 0;
-      for (let dy = -4; dy <= 4 && !hit; dy++)
-        for (let dx = -4; dx <= 4; dx++) {
-          const xx = x + dx;
-          const yy = y + dy;
-          if (xx >= 0 && yy >= 0 && xx < w && yy < h && low[yy * w + xx]) {
-            hit = 255;
-            break;
+  let gen, patch, out;
+  try {
+    gen = await createImageBitmap(new Blob([generated], { type: 'image/png' }));
+    const { low, w, h } = lowMask(mask, rect, k, size);
+    // grow the selection by four cells so the seam sits outside what was painted
+    const grown = new Uint8Array(low.length);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        let hit = 0;
+        for (let dy = -4; dy <= 4 && !hit; dy++)
+          for (let dx = -4; dx <= 4; dx++) {
+            const xx = x + dx;
+            const yy = y + dy;
+            if (xx >= 0 && yy >= 0 && xx < w && yy < h && low[yy * w + xx]) {
+              hit = 255;
+              break;
+            }
           }
-        }
-      grown[y * w + x] = hit;
+        grown[y * w + x] = hit;
+      }
+    const W = size.width;
+    const H = size.height;
+    let weights = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const sy = Math.min(h - 1, Math.floor((y * h) / H));
+      for (let x = 0; x < W; x++) weights[y * W + x] = grown[sy * w + Math.min(w - 1, Math.floor((x * w) / W))];
     }
-  const W = size.width;
-  const H = size.height;
-  let weights = new Float32Array(W * H);
-  for (let y = 0; y < H; y++) {
-    const sy = Math.min(h - 1, Math.floor((y * h) / H));
-    for (let x = 0; x < W; x++) weights[y * W + x] = grown[sy * w + Math.min(w - 1, Math.floor((x * w) / W))];
+    weights = blur(blur(weights, W, H, 20), W, H, 20);
+    patch = makeCanvas(W, H);
+    const pctx = patch.getContext('2d');
+    pctx.imageSmoothingQuality = 'high';
+    pctx.drawImage(gen, 0, 0, W, H);
+    const pd = pctx.getImageData(0, 0, W, H);
+    for (let i = 0; i < weights.length; i++) pd.data[i * 4 + 3] = Math.round((pd.data[i * 4 + 3] * weights[i]) / 255);
+    pctx.putImageData(pd, 0, 0);
+    out = makeCanvas(source.width, source.height);
+    const octx = out.getContext('2d');
+    octx.drawImage(source, 0, 0);
+    octx.imageSmoothingQuality = 'high';
+    octx.drawImage(patch, rect.x, rect.y, rect.width, rect.height);
+    releaseCanvas(patch);
+    return copyTextChunks(generated, await pngBytes(out));
+  } finally {
+    gen?.close?.();
+    releaseCanvas(patch);
+    releaseCanvas(out);
   }
-  weights = blur(blur(weights, W, H, 20), W, H, 20);
-  const patch = makeCanvas(W, H);
-  const pctx = patch.getContext('2d');
-  pctx.imageSmoothingQuality = 'high';
-  pctx.drawImage(gen, 0, 0, W, H);
-  const pd = pctx.getImageData(0, 0, W, H);
-  for (let i = 0; i < weights.length; i++) pd.data[i * 4 + 3] = Math.round((pd.data[i * 4 + 3] * weights[i]) / 255);
-  pctx.putImageData(pd, 0, 0);
-  const out = makeCanvas(source.width, source.height);
-  const octx = out.getContext('2d');
-  octx.drawImage(source, 0, 0);
-  octx.imageSmoothingQuality = 'high';
-  octx.drawImage(patch, rect.x, rect.y, rect.width, rect.height);
-  return copyTextChunks(generated, await pngBytes(out));
 }

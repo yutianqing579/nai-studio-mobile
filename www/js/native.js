@@ -71,12 +71,13 @@ export function request({ method = 'GET', url, headers = {}, body = null, timeou
 }
 
 export function bytesToBase64(bytes) {
-  let out = '';
-  const chunk = 0x8000;
+  if (!bytes?.length) return '';
+  const chunk = 32766; // multiple of 3 so each slice encodes cleanly without inner '=' padding
+  const parts = [];
   for (let i = 0; i < bytes.length; i += chunk) {
-    out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    parts.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))));
   }
-  return btoa(out);
+  return parts.join('');
 }
 
 export function base64ToBytes(b64) {
@@ -102,6 +103,22 @@ export async function saveImage(name, bytes, mime = 'image/png') {
   if (!NB) {
     download(name, bytes, mime);
     return 'ok';
+  }
+  if (bytes.length > 1048576 && typeof NB.imageOpen === 'function') {
+    const handle = 'i' + Date.now().toString(36) + '_' + seq++;
+    const opened = NB.imageOpen(handle, name, mime);
+    if (opened !== 'ok') return opened;
+    try {
+      const step = 786432; // 768 KB (divisible by 3)
+      for (let i = 0; i < bytes.length; i += step) {
+        const r = NB.fileWrite(handle, bytesToBase64(bytes.subarray(i, i + step)));
+        if (r !== 'ok') throw new Error(r);
+      }
+      return NB.fileClose(handle, true);
+    } catch (e) {
+      NB.fileClose(handle, false);
+      return String(e.message || e);
+    }
   }
   return NB.saveImage(name, bytesToBase64(bytes), mime);
 }

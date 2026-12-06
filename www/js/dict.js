@@ -26,17 +26,45 @@ export function load() {
   if (ready) return ready;
   ready = (async () => {
     const text = await (await fetch('data/dict.tsv')).text();
-    const lines = text.split('\n');
-    tags = new Array(lines.length);
-    cns = new Array(lines.length);
-    cats = new Uint8Array(lines.length);
-    for (let i = 0; i < lines.length; i++) {
-      const a = lines[i].indexOf('\t');
-      const b = lines[i].lastIndexOf('\t');
-      tags[i] = lines[i].slice(0, a);
-      cns[i] = lines[i].slice(a + 1, b);
-      cats[i] = Number(lines[i].slice(b + 1)) || 0;
-      index.set(tags[i], i);
+    let total = 0;
+    for (let p = 0; p < text.length; ) {
+      const nl = text.indexOf('\n', p);
+      const end = nl < 0 ? text.length : nl;
+      if (end > p && !(end === p + 1 && text.charCodeAt(p) === 13)) total++;
+      if (nl < 0) break;
+      p = nl + 1;
+    }
+    tags = new Array(total);
+    cns = new Array(total);
+    cats = new Uint8Array(total);
+    let i = 0;
+    for (let p = 0; p < text.length; ) {
+      const nl = text.indexOf('\n', p);
+      let end = nl < 0 ? text.length : nl;
+      if (end > p && text.charCodeAt(end - 1) === 13) end--;
+      if (end > p) {
+        const a = text.indexOf('\t', p);
+        const b = a >= 0 && a < end ? text.indexOf('\t', a + 1) : -1;
+        const tag = a >= 0 && a < end ? text.slice(p, a) : text.slice(p, end);
+        let rawCn = '';
+        let cat = 0;
+        if (a >= 0 && a < end) {
+          if (b >= 0 && b < end) {
+            rawCn = text.slice(a + 1, b);
+            cat = Number(text.slice(b + 1, end)) || 0;
+          } else {
+            rawCn = text.slice(a + 1, end);
+          }
+        }
+        const cn = rawCn === '=' ? tag : rawCn === '~' ? tag.replace(/_/g, ' ') : rawCn;
+        tags[i] = tag;
+        cns[i] = cn;
+        cats[i] = cat;
+        index.set(tag, i);
+        i++;
+      }
+      if (nl < 0) break;
+      p = nl + 1;
     }
     for (const row of await db.all('dict')) user.set(row.tag, row);
     await loadPhrases();
@@ -283,13 +311,14 @@ export function segment(input) {
 export function candidates(tag, limit = 8) {
   const words = normTag(tag).split(/[_\-]+/).filter((w) => w.length > 1 || /\d/.test(w));
   if (!words.length) return [];
+  const matchers = words.map((w) => [w, new RegExp(`(^|_)${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(_|$)`)]);
   const scored = [];
   for (let i = 0; i < tags.length; i++) {
     const t = tags[i];
     let score = 0;
-    for (const w of words) {
+    for (const [w, re] of matchers) {
       if (!t.includes(w)) continue;
-      score += new RegExp(`(^|_)${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(_|$)`).test(t) ? 2 : 1;
+      score += re.test(t) ? 2 : 1;
     }
     if (!score) continue;
     if (t.includes('(')) score -= 1.5; // names of characters and series are rarely what was meant
@@ -329,4 +358,9 @@ export function isPhraseTag(tag) {
     for (const v of phrases.values()) for (const t of v.split(',')) phraseTags.add(normTag(t));
   }
   return phraseTags.has(normTag(tag));
+}
+
+export function releaseCaches() {
+  cnIndex = null;
+  phraseTags = null;
 }
