@@ -251,7 +251,11 @@ export async function deleteForever(ids) {
 }
 
 export async function imageToDraft(record) {
-  if (record.draft) return structuredClone(record.draft);
+  if (record.draft) {
+    const draft = structuredClone(record.draft);
+    delete draft.quickApplyId;
+    return draft;
+  }
   const bytes = await pngBytes(record.id);
   const draft = metaToDraft(await readPngDeep(bytes));
   return draft;

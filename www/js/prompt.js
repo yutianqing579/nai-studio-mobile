@@ -336,18 +336,28 @@ export function resolveRandom(text, pools) {
   return { text: out, picks };
 }
 
-/** Appends the pieces of `addition` that `existing` does not have yet (compared tag by tag). */
+export function mergeKey(chip) {
+  if (chip.kind === 'random' || chip.kind === 'text') return chip.kind + '|' + chip.text.trim();
+  return normTag(chip.text) + '|' + Math.round(chip.weight * 100);
+}
+
+/** Adds new chips, keeping tags before any literal "Text:" block. */
 export function mergePrompt(existing, addition) {
-  const key = (c) => normTag(c.text) + '|' + (c.kind === 'tag' ? Math.round(c.weight * 100) : c.kind);
-  const have = new Set(parseChips(existing).map(key));
-  const fresh = [];
+  const source = String(existing || '');
+  const have = new Set(parseChips(source).map(mergeKey));
+  const freshTags = [];
+  const freshText = [];
   for (const c of parseChips(addition)) {
-    const k = key(c);
+    const k = mergeKey(c);
     if (have.has(k)) continue;
     have.add(k);
-    fresh.push(c.raw);
+    if (c.kind === 'text') freshText.push(c.raw);
+    else freshTags.push(c.raw);
   }
-  return [String(existing || '').trim().replace(/[,，]\s*$/, ''), ...fresh].filter(Boolean).join(', ');
+  const textAt = findTextBlockStart(source);
+  const head = (textAt < 0 ? source : source.slice(0, textAt)).trim().replace(/[,，]\s*$/, '');
+  const text = textAt < 0 ? '' : source.slice(textAt).trim();
+  return [head, ...freshTags, text, ...freshText].filter(Boolean).join(', ');
 }
 
 // ---------- duplicate tags ----------

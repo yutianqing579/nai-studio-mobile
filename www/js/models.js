@@ -57,6 +57,18 @@ export const MODELS = {
 };
 export const MODEL_ORDER = Object.keys(MODELS);
 
+/** Parts of the draft that would be removed by switching models. */
+export function modelLosses(draft, model) {
+  const caps = MODELS[model];
+  const lost = [];
+  if (!caps.vibe && draft.vibes.length) lost.push('Vibe');
+  if (!caps.precise && draft.precise.length) lost.push('精确参考');
+  if (caps.precise && !caps.precise.outfit && draft.precise.some((r) => r.type === 'costume')) lost.push('服装参考');
+  if (!caps.img2img && draft.base) lost.push('底图');
+  if (draft.characters.length > caps.maxCharacters) lost.push(`超出 ${caps.maxCharacters} 个的角色`);
+  return lost;
+}
+
 export const MEDIUM_FIXED = { steps: 14, sampler: 'k_euler_ancestral', uc: 'Heavy' };
 
 export const SAMPLERS = [

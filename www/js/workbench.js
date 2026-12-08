@@ -4,7 +4,7 @@ import { promptEditor } from './editor.js';
 import * as store from './store.js';
 import { state, setDraft, replaceDraft, on, emit } from './store.js';
 import {
-  MODELS, MODEL_ORDER, SAMPLERS, NOISE_SCHEDULES, QUALITY_LABEL, UC_LABEL, SIZE_PRESETS, GRID_COLS, normalizeDraft, fitSize,
+  MODELS, MODEL_ORDER, SAMPLERS, NOISE_SCHEDULES, QUALITY_LABEL, UC_LABEL, SIZE_PRESETS, GRID_COLS, normalizeDraft, fitSize, modelLosses,
   PRECISE_KINDS, keepsOutfit,
 } from './models.js';
 import { pickFiles } from './native.js';
@@ -18,7 +18,7 @@ import { shouldBlur, revealOne } from './nsfw.js';
 import { vibeEntries, vibeEntry, pickVibe, refFor, saveRefToLibrary, embeddedVibeRefs, imageVibeRefs } from './vibes.js';
 import { fixedInfo } from './vibefile.js';
 import { openAssistant } from './assist.js';
-import { savePackDialog } from './packs.js';
+import { quickApplyDialog, savePackDialog } from './packs.js';
 
 let editors = [];
 
@@ -47,13 +47,14 @@ export function workbenchView({ goto }) {
         icon('ri-arrow-down-s-line'),
       ),
       h('div.spacer'),
+      iconBtn('ri-inbox-unarchive-line', () => quickApplyDialog(), { title: '快速套用' }),
       iconBtn('ri-inbox-archive-line', () => savePackDialog(state.draft), { title: '打包存为组合' }),
       iconBtn('ri-image-add-line', readImage, { title: '读图' }),
       h(
         'button.anlas-pill',
         { type: 'button', onclick: refreshAnlas },
         icon('ri-copper-coin-line'),
-        relay ? '中转站' : sub ? String(sub.anlas) : '—',
+        h('span.anlas-value', {}, relay ? '中转站' : sub ? String(sub.anlas) : '—'),
         sub && !relay ? h('span.tier', {}, TIER_NAMES[sub.tier] || '') : null,
       ),
     );
@@ -95,14 +96,9 @@ export function workbenchView({ goto }) {
     if (!v || v === cur) return;
     const [model, effort] = v.split('|');
     const caps = MODELS[model];
-    const lost = [];
-    if (!caps.vibe && d.vibes.length) lost.push('Vibe');
-    if (!caps.precise && d.precise.length) lost.push('精确参考');
-    if (caps.precise && !caps.precise.outfit && d.precise.some((r) => r.type === 'costume')) lost.push('服装参考');
+    const lost = modelLosses(d, model);
     if (caps.precise && d.precise.some((r) => (r.strength ?? 1) > caps.precise.strengthMax))
       toast(`${caps.name} 的精确参考强度最高 ${caps.precise.strengthMax}，超过的会调低`);
-    if (!caps.img2img && d.base) lost.push('底图');
-    if (d.characters.length > caps.maxCharacters) lost.push(`超出 ${caps.maxCharacters} 个的角色`);
     if (lost.length && !(await confirmDialog(`${caps.name} 不支持${lost.join('、')}，切换后会移除它们。`, { ok: '切换' }))) return;
     const next = { ...d, model, effort: effort || null };
     if (d.characters.length > caps.maxCharacters) next.characters = d.characters.slice(0, caps.maxCharacters);

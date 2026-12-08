@@ -296,7 +296,8 @@ export function applyResult(result, mode = 'append') {
     }
   }
   if (result.sentence && result.sentenceSelected !== false) prompt = [prompt, result.sentence].filter(Boolean).join(', ');
-  setDraft({ prompt, negative, characters });
+  // replacing the prompt wholesale makes the last 快速套用 record meaningless for this draft
+  setDraft({ prompt, negative, characters, ...(mode === 'replace' ? { quickApplyId: null } : {}) });
   return { overflow };
 }
 

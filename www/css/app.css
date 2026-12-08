@@ -216,6 +216,37 @@ i[class*=' ri-'] {
 .icon-btn.fav {
   color: var(--accent);
 }
+@media (max-width: 420px) {
+  .workbench .topbar {
+    gap: 3px;
+    padding-inline: 6px;
+  }
+  .workbench .topbar .model-pill,
+  .workbench .topbar .anlas-pill {
+    min-width: 0;
+    gap: 3px;
+    padding-inline: 6px;
+  }
+  .workbench .topbar .model-name,
+  .workbench .topbar .anlas-value,
+  .workbench .topbar .tier {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .workbench .topbar .anlas-pill {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 0;
+  }
+  .workbench .topbar .anlas-pill .tier {
+    grid-column: 2;
+  }
+}
+@media (max-width: 360px) {
+  .workbench .topbar .icon-btn {
+    width: 36px;
+  }
+}
 
 /* buttons */
 .btn {
@@ -2302,6 +2333,25 @@ button.slider-value:active {
   font-size: 12.5px;
   color: var(--muted);
   word-break: break-word;
+}
+.quick-apply .qa-group-title {
+  margin: 16px 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 650;
+}
+.quick-apply .check-label {
+  overflow-wrap: anywhere;
+}
+.quick-apply .qa-badge {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  white-space: nowrap;
 }
 .pack-form .field > label {
   margin-top: 4px;

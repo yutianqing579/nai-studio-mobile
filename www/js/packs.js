@@ -1,10 +1,11 @@
 // Prompt packs: the positive prompt, negative prompt, characters and (optionally) parameters
 // of one setup, saved together as one material. Any part can be left out when saving or applying.
-import { h, icon, btn, sheet, toast, choose, segmented, field } from './ui.js';
+import { h, icon, btn, sheet, toast, choose, segmented, field, confirmDialog } from './ui.js';
 import * as store from './store.js';
 import { state, replaceDraft, emit } from './store.js';
-import { MODELS, SAMPLERS, QUALITY_LABEL, UC_LABEL, normalizeDraft } from './models.js';
-import { mergePrompt, promptTags } from './prompt.js';
+import { uid } from './db.js';
+import { MODELS, SAMPLERS, QUALITY_LABEL, UC_LABEL, modelLosses, normalizeDraft } from './models.js';
+import { chipsToString, mergeKey, mergePrompt, parseChips, promptTags } from './prompt.js';
 
 const PARAM_KEYS = ['model', 'effort', 'width', 'height', 'steps', 'scale', 'rescale', 'sampler', 'noise', 'quality', 'uc', 'aiPositions'];
 
@@ -150,30 +151,54 @@ export function savePackDialog(draft, { title = '打包存为组合' } = {}) {
 /** Applies the chosen parts of a pack to the workbench draft. */
 export function applyPack(pack, parts, mode = 'append') {
   const d = structuredClone(state.draft);
-  if (parts.params && pack.params) Object.assign(d, structuredClone(pack.params));
+  const { dropped } = applyPackParts(d, {
+    prompt: parts.prompt && pack.prompt,
+    negative: parts.negative && pack.negative,
+    characters: (pack.characters || []).filter((_, i) => parts[`char:${i}`]),
+    params: parts.params && pack.params,
+  }, mode);
+  // a whole part replaced from elsewhere: the last 快速套用 no longer describes this draft
+  if (mode === 'replace') delete d.quickApplyId;
+  replaceDraft(normalizeDraft(d));
+  pack.uses = (pack.uses || 0) + 1;
+  store.saveMaterial(pack);
+  return { dropped };
+}
+
+function applyPackParts(d, { prompt, negative, characters, params }, mode) {
+  if (params) Object.assign(d, structuredClone(params));
   const caps = MODELS[d.model] || MODELS[state.draft.model];
-  if (parts.prompt && pack.prompt) d.prompt = mode === 'replace' ? pack.prompt : mergePrompt(d.prompt, pack.prompt);
-  if (parts.negative && pack.negative) d.negative = mode === 'replace' ? pack.negative : mergePrompt(d.negative, pack.negative);
+  if (prompt) d.prompt = mode === 'replace' ? prompt : mergePrompt(d.prompt, prompt);
+  if (negative) d.negative = mode === 'replace' ? negative : mergePrompt(d.negative, negative);
   let dropped = 0;
-  const chosen = (pack.characters || []).filter((_, i) => parts[`char:${i}`]);
-  if (chosen.length) {
+  const charIds = [];
+  if (characters.length) {
     if (mode === 'replace') d.characters = [];
-    for (const c of chosen) {
+    for (const c of characters) {
       if (d.characters.length >= caps.maxCharacters) {
         dropped++;
         continue;
       }
-      d.characters.push({ id: 'c' + Date.now().toString(36) + d.characters.length, name: c.name, prompt: c.prompt, negative: c.negative, pos: c.pos || 'C3', enabled: true });
+      let id;
+      do {
+        id = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      } while (d.characters.some((character) => character.id === id));
+      d.characters.push({ id, name: c.name, prompt: c.prompt, negative: c.negative, pos: c.pos || 'C3', enabled: true });
+      charIds.push(id);
     }
   }
   if (d.characters.length > caps.maxCharacters) {
     dropped += d.characters.length - caps.maxCharacters;
     d.characters = d.characters.slice(0, caps.maxCharacters);
   }
-  replaceDraft(normalizeDraft(d));
-  pack.uses = (pack.uses || 0) + 1;
-  store.saveMaterial(pack);
-  return { dropped };
+  return { dropped, charIds };
+}
+
+function confirmPackModelLosses(draft, model) {
+  const caps = MODELS[model];
+  if (!caps || model === draft.model) return;
+  const lost = modelLosses(draft, model);
+  if (lost.length) return confirmDialog(`${caps.name} 不支持${lost.join('、')}，套用后会移除它们。`, { ok: '套用' });
 }
 
 export function applyPackDialog(pack) {
@@ -209,15 +234,214 @@ export function applyPackDialog(pack) {
         label: '用到工作台',
         cls: 'primary',
         icon: 'ri-check-line',
-        onClick: () => {
+        onClick: async () => {
           const parts = Object.fromEntries(rows.map(([k, r]) => [k, r.isOn()]));
           if (!Object.values(parts).some(Boolean)) {
             toast('至少选一个部分');
             return false;
           }
+          const confirmation = parts.params && confirmPackModelLosses(state.draft, pack.params?.model);
+          if (confirmation && !(await confirmation)) return false;
           const { dropped } = applyPack(pack, parts, mode);
           toast(dropped ? `已使用；角色超过上限，${dropped} 个没有加入` : `已使用「${pack.name}」`);
           emit('navigate', 'workbench');
+        },
+      },
+    ],
+  });
+}
+
+function withoutAppliedChips(prompt, applied) {
+  if (!applied) return prompt;
+  const counts = new Map();
+  for (const chip of parseChips(applied)) {
+    const key = mergeKey(chip);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const chips = parseChips(prompt);
+  const remaining = [];
+  for (let i = chips.length - 1; i >= 0; i--) {
+    const key = mergeKey(chips[i]);
+    const count = counts.get(key) || 0;
+    if (count > 0) counts.set(key, count - 1);
+    else remaining.push(chips[i]);
+  }
+  return chips.length === remaining.length ? prompt : chipsToString(remaining.reverse());
+}
+
+/** The pieces of `addition` that `existing` did not have yet, i.e. what mergePrompt really adds. */
+function addedBy(existing, addition) {
+  const have = new Set(parseChips(existing).map(mergeKey));
+  const added = [];
+  for (const chip of parseChips(addition)) {
+    const key = mergeKey(chip);
+    if (have.has(key)) continue;
+    have.add(key);
+    added.push(chip);
+  }
+  return chipsToString(added);
+}
+
+function validQuickApplied() {
+  const record = state.settings.quickApplied;
+  return record?.id && state.draft.quickApplyId === record.id ? record : null;
+}
+
+function draftForQuickApply(mode) {
+  const d = structuredClone(state.draft);
+  const previous = mode === 'switch' && validQuickApplied();
+  if (previous) {
+    d.prompt = withoutAppliedChips(d.prompt, previous.prompt);
+    d.negative = withoutAppliedChips(d.negative, previous.negative);
+    const charIds = new Set(previous.charIds);
+    d.characters = d.characters.filter((c) => !charIds.has(c.id));
+  }
+  return d;
+}
+
+function lastPackParams(selected) {
+  for (let i = selected.length - 1; i >= 0; i--) {
+    const m = selected[i];
+    if (m.kind === 'pack' && m.params) return m.params;
+  }
+  return null;
+}
+
+/** Applies several materials in selection order. */
+export function quickApply(ids, mode) {
+  const materials = new Map(state.materials.map((m) => [m.id, m]));
+  const selected = [...new Set(ids)]
+    .map((id) => materials.get(id))
+    .filter((m) => m?.kind === 'pack' || m?.kind === 'snippet');
+  if (!selected.length) return { dropped: 0 };
+
+  const combined = { prompt: '', negative: '', characters: [], params: lastPackParams(selected) };
+  for (const m of selected) {
+    combined.prompt = mergePrompt(combined.prompt, m.kind === 'snippet' ? m.text : m.prompt);
+    if (m.kind === 'pack') {
+      combined.negative = mergePrompt(combined.negative, m.negative);
+      combined.characters.push(...(m.characters || []));
+    }
+  }
+
+  const d = draftForQuickApply(mode);
+
+  // remember only what this apply really put in: a tag the user already had stays theirs, so a later 切换 keeps it
+  const put = (before, text) => (mode === 'replace' ? text : addedBy(before, text));
+  const record = { prompt: put(d.prompt, combined.prompt), negative: put(d.negative, combined.negative) };
+  const { dropped, charIds } = applyPackParts(d, combined, mode);
+  d.quickApplyId = uid('qa_');
+  replaceDraft(normalizeDraft(d));
+  store.saveSettings({
+    quickApplyMode: mode,
+    quickApplied: {
+      id: d.quickApplyId,
+      ids: selected.map((m) => m.id),
+      prompt: record.prompt,
+      negative: record.negative,
+      charIds,
+      at: Date.now(),
+    },
+  });
+  for (const m of selected) {
+    m.uses = (m.uses || 0) + 1;
+    store.saveMaterial(m);
+  }
+  return { dropped };
+}
+
+export function quickApplyDialog() {
+  let mode = state.settings.quickApplyMode || 'switch';
+  const current = new Set(validQuickApplied()?.ids);
+  const selected = new Map();
+  const group = (kind, title) => {
+    const rows = state.materials
+      .filter((m) => m.kind === kind)
+      .sort((a, b) => (b.uses || 0) - (a.uses || 0) || b.createdAt - a.createdAt)
+      .map((m) => {
+        const inUse = current.has(m.id);
+        const row = checkRow({
+          label: [m.name, inUse ? h('span.qa-badge', {}, '在用') : null],
+          hint: kind === 'pack' ? [packSummary(m), short(m.prompt)].filter(Boolean).join(' · ') : short(m.text),
+          on: false,
+          onChange: (on) => {
+            if (on) selected.set(m.id, m);
+            else selected.delete(m.id);
+          },
+        });
+        row.dataset.id = m.id;
+        row.classList.toggle('current', inUse);
+        return row;
+      });
+    return rows.length ? h('section', {}, h('h3.qa-group-title', {}, title), h('div.check-list', {}, rows)) : null;
+  };
+  const hasMaterials = state.materials.some((m) => m.kind === 'pack' || m.kind === 'snippet');
+
+  sheet({
+    title: '快速套用',
+    full: true,
+    cls: 'quick-apply',
+    content: (close) => h(
+      'div.pack-form',
+      {},
+      field(
+        '方式',
+        segmented([['switch', '切换'], ['append', '追加'], ['replace', '替换']], mode, (v) => (mode = v)),
+        [
+          h('div', {}, '切换：去掉上一次用这里套上的内容，再放入新选的，你自己写的其他内容不动。参数不会还原。'),
+          h('div', {}, '追加：加在现有内容后面，重复的 Tag 跳过。'),
+          h('div', {}, '替换：选中内容里有的部分（正面、负面、角色、参数）整段换掉。'),
+        ],
+      ),
+      hasMaterials
+        ? [group('pack', '组合'), group('snippet', '片段')]
+        : h(
+            'div.empty.qa-empty',
+            {},
+            h('div', {}, '还没有组合或片段'),
+            btn('去素材库', () => {
+              close();
+              emit('navigate', 'materials');
+            }, { cls: 'ghost' }),
+          ),
+    ),
+    actions: [
+      { label: '取消', cls: 'ghost' },
+      {
+        label: '用到工作台',
+        cls: 'primary',
+        icon: 'ri-check-line',
+        onClick: async (close) => {
+          if (!selected.size) {
+            toast('至少选一项');
+            return false;
+          }
+          const chosen = [...selected.values()];
+          const chosenMode = mode;
+          const model = lastPackParams(chosen)?.model;
+          if (model && model !== state.draft.model) {
+            const confirmation = confirmPackModelLosses(draftForQuickApply(chosenMode), model);
+            if (confirmation && !(await confirmation)) return false;
+          }
+          const previousDraft = structuredClone(state.draft);
+          const previousApplied = state.settings.quickApplied;
+          const { dropped } = quickApply(chosen.map((m) => m.id), chosenMode);
+          const appliedDraft = JSON.stringify(state.draft);
+          const names = chosen.map((m) => m.name).join('、');
+          const verb = chosenMode === 'switch' ? '切换到' : chosenMode === 'append' ? '追加' : '替换为';
+          close();
+          emit('navigate', 'workbench');
+          toast(`已${verb}「${names}」` + (dropped ? `；角色超过上限，${dropped} 个没有加入` : ''), '', {
+            action: '撤销',
+            onAction: () => {
+              if (JSON.stringify(state.draft) !== appliedDraft) {
+                toast('套用后又改过提示词，不能撤销了');
+                return;
+              }
+              replaceDraft(previousDraft);
+              store.saveSettings({ quickApplied: previousApplied });
+            },
+          });
         },
       },
     ],
