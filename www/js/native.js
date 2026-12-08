@@ -31,36 +31,39 @@ window.__nativeHttp = async (id, status, info, error) => {
 
 /** HTTP without CORS limits on the phone. Resolves to {status, contentType, body: Uint8Array}. */
 export function request({ method = 'GET', url, headers = {}, body = null, timeout = 180000, signal } = {}) {
+  const cancelled = () => Object.assign(new Error('已取消'), { aborted: true });
   if (NB) {
     return new Promise((resolve, reject) => {
       const id = 'r' + Date.now().toString(36) + '_' + seq++;
-      pending.set(id, { resolve, reject });
+      // a cancel that lands while the downloaded body is being read still wins
+      pending.set(id, { resolve: (v) => (signal?.aborted ? reject(cancelled()) : resolve(v)), reject });
       if (signal) {
         if (signal.aborted) {
           pending.delete(id);
-          return reject(Object.assign(new Error('已取消'), { aborted: true }));
+          return reject(cancelled());
         }
         signal.addEventListener('abort', () => {
           NB.abort(id);
           const job = pending.get(id);
           if (job) {
             pending.delete(id);
-            job.reject(Object.assign(new Error('已取消'), { aborted: true }));
+            job.reject(cancelled());
           }
         });
       }
       NB.http(id, method, url, JSON.stringify(headers), body == null ? '' : String(body), timeout);
     });
   }
+  if (signal?.aborted) return Promise.reject(cancelled()); // cancelled before it was sent
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   signal?.addEventListener('abort', () => controller.abort());
   return fetch(url, { method, headers, body, signal: controller.signal })
-    .then(async (r) => ({
-      status: r.status,
-      contentType: r.headers.get('content-type') || '',
-      body: new Uint8Array(await r.arrayBuffer()),
-    }))
+    .then(async (r) => {
+      const res = { status: r.status, contentType: r.headers.get('content-type') || '', body: new Uint8Array(await r.arrayBuffer()) };
+      if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      return res;
+    })
     .catch((e) => {
       throw Object.assign(new Error(e.name === 'AbortError' ? '已取消或超时' : e.message), {
         network: true,

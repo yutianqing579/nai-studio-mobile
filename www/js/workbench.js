@@ -158,27 +158,30 @@ export function workbenchView({ goto }) {
         'div.stage-meta',
         {},
         h('span', {}, `${rec.width}×${rec.height}`),
-        rec.seed != null ? h('span', {}, `Seed ${rec.seed}`) : null,
-        h('div.spacer'),
-        iconBtn('ri-arrow-go-back-line', () => useImageDraft(rec), { title: '回到这张的提示词' }),
-        rec.seed != null
-          ? iconBtn('ri-seedling-line', () => {
-              setDraft({ seed: rec.seed, seedLocked: true });
-              toast(`已固定 Seed ${rec.seed}`);
-            }, { title: '用这张的 Seed' })
-          : null,
-        iconBtn('ri-brush-line', () => openInpaint(rec), { title: '局部重绘' }),
-        iconBtn('ri-magic-line', async () => {
-          const v = await choose('修图', [
-            { value: 'enhance', label: '增强', icon: 'ri-sparkling-line', hint: '用这张图的提示词再细化一遍，可同时放大' },
-            { value: 'outpaint', label: '扩图', icon: 'ri-expand-diagonal-line', hint: '把画布往外拉，新区域由 AI 画出来' },
-            { value: 'more', label: '放大、导演工具…', icon: 'ri-more-line', hint: '在大图里打开全部操作' },
-          ]);
-          if (v === 'enhance') openEnhance(rec);
-          else if (v === 'outpaint') openOutpaint(rec);
-          else if (v === 'more') openDetail(id);
-        }, { title: '增强与扩图' }),
-        iconBtn('ri-fullscreen-line', () => openDetail(id), { title: '查看' }),
+        rec.seed != null ? h('span.stage-seed', {}, `Seed ${rec.seed}`) : null,
+        h(
+          'div.stage-actions',
+          {},
+          iconBtn('ri-arrow-go-back-line', () => useImageDraft(rec), { title: '回到这张的提示词' }),
+          rec.seed != null
+            ? iconBtn('ri-seedling-line', () => {
+                setDraft({ seed: rec.seed, seedLocked: true });
+                toast(`已固定 Seed ${rec.seed}`);
+              }, { title: '用这张的 Seed' })
+            : null,
+          iconBtn('ri-brush-line', () => openInpaint(rec), { title: '局部重绘' }),
+          iconBtn('ri-magic-line', async () => {
+            const v = await choose('修图', [
+              { value: 'enhance', label: '增强', icon: 'ri-sparkling-line', hint: '用这张图的提示词再细化一遍，可同时放大' },
+              { value: 'outpaint', label: '扩图', icon: 'ri-expand-diagonal-line', hint: '把画布往外拉，新区域由 AI 画出来' },
+              { value: 'more', label: '放大、导演工具…', icon: 'ri-more-line', hint: '在大图里打开全部操作' },
+            ]);
+            if (v === 'enhance') openEnhance(rec);
+            else if (v === 'outpaint') openOutpaint(rec);
+            else if (v === 'more') openDetail(id);
+          }, { title: '增强与扩图' }),
+          iconBtn('ri-fullscreen-line', () => openDetail(id), { title: '查看' }),
+        ),
       ),
     );
   }

@@ -426,9 +426,9 @@ export function randomSeed() {
 
 /**
  * Builds the generate-image request for one image.
- * helpers: { pools, baseImage(draft) -> b64, vibeEncoding(ref, model) -> b64|null (null = needs encoding), preciseImage(ref) -> b64 }
+ * helpers: { pools, baseImage(draft) -> b64, vibeEncoding(ref, model, signal) -> b64|null (null = needs encoding), preciseImage(ref) -> b64 }
  */
-export async function buildRequest(draft, helpers, { seed, dryRun = false } = {}) {
+export async function buildRequest(draft, helpers, { seed, dryRun = false, signal } = {}) {
   const caps = MODELS[draft.model];
   if (!caps) throw new ApiError('这个模型暂不支持生成');
   const medium = caps.effort && draft.effort === 'Medium';
@@ -512,7 +512,7 @@ export async function buildRequest(draft, helpers, { seed, dryRun = false } = {}
     parameters.reference_strength_multiple = [];
     parameters.reference_information_extracted_multiple = [];
     for (const ref of draft.vibes) {
-      const enc = dryRun ? await helpers.vibeCached(ref, draft.model) : await helpers.vibeEncoding(ref, draft.model);
+      const enc = dryRun ? await helpers.vibeCached(ref, draft.model) : await helpers.vibeEncoding(ref, draft.model, signal);
       if (!enc) pendingEncodes++;
       parameters.reference_image_multiple.push(enc || 'pending');
       parameters.reference_strength_multiple.push(ref.strength ?? 0.6);
@@ -569,12 +569,73 @@ export async function generate(settings, req, { signal } = {}) {
   return extractImages(res, ep.relay)[0];
 }
 
-export async function encodeVibe(settings, imageB64, model, information) {
+/**
+ * A base64 string as it would be stored, or null when it is not well-formed base64. Only line breaks are
+ * allowed inside (wrapped base64); a space means it is words, e.g. "Service temporarily unavailable…".
+ */
+function base64Of(value) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim().replace(/\r?\n/g, '');
+  return s.length >= 64 && s.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(s) ? s : null;
+}
+
+/** Base64 in a JSON reply: the first well-formed one of the fields relays use. */
+function base64InJson(text) {
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return undefined; // not JSON at all
+  }
+  for (const v of [j?.encoding, j?.vibe, j?.data?.encoding, j?.data, j?.result]) {
+    const b = base64Of(v);
+    if (b) return b;
+  }
+  return null;
+}
+
+/**
+ * The encoding in an encode-vibe reply, or null when the reply is not one (so nothing bad is ever cached).
+ * NovelAI sends raw bytes (application/octet-stream); some relays send base64 in JSON or as plain text.
+ */
+export function vibeEncodingOf(body, contentType = '') {
+  if (!body?.length) return null;
+  const type = String(contentType).toLowerCase();
+  const text = () => new TextDecoder().decode(body).replace(/^﻿/, '').trim();
+  if (type.includes('json')) return base64InJson(text()) || null;
+  if (type.startsWith('text/') || type.includes('html') || type.includes('xml')) return type.startsWith('text/plain') ? base64Of(text()) : null;
+  if (!type.includes('octet-stream')) {
+    // no usable type: look at how it starts, after any BOM and leading blanks
+    let i = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? 3 : 0;
+    while (i < body.length && [9, 10, 13, 32].includes(body[i])) i++;
+    const head = new TextDecoder().decode(body.subarray(i, i + 256));
+    if (/^<(?:!doctype|html|head|body|!--|\?xml)/i.test(head)) return null;
+    if (/^\{\s*"/.test(head)) {
+      // looks like JSON: read it as JSON, and a cut-off or unusable one is refused rather than taken as bytes
+      return base64InJson(text()) || null;
+    }
+    if (/^[{[]/.test(head)) {
+      // parses as JSON → judged as JSON (an error list is refused); does not parse → raw bytes that start with { or [
+      const b = base64InJson(text());
+      if (b !== undefined) return b;
+    }
+  }
+  return bytesToBase64(body);
+}
+
+export async function encodeVibe(settings, imageB64, model, information, { signal } = {}) {
   const ep = endpoints(settings);
-  if (ep.relay) throw new ApiError('中转站一般不支持新的 Vibe 编码，请换回官方连接或去掉新加的 Vibe');
-  const res = await send(settings, ep.encodeVibe, { image: imageB64, information_extracted: information, model });
-  if (!res.body.length) throw new ApiError('Vibe 编码响应为空');
-  return bytesToBase64(res.body);
+  let res;
+  try {
+    res = await send(settings, ep.encodeVibe, { image: imageB64, information_extracted: information, model }, { signal });
+  } catch (e) {
+    if (ep.relay && [404, 405, 501].includes(e.status))
+      throw new ApiError(`当前中转站地址无法完成 Vibe 编码（HTTP ${e.status}）。请核对中转站地址，或导入已有的 .naiv4vibe 文件`, e.status);
+    throw e;
+  }
+  const encoding = vibeEncodingOf(res.body, res.contentType);
+  if (!encoding) throw new ApiError(ep.relay ? '中转站返回的不是 Vibe 编码，可能不支持这个功能' : 'Vibe 编码响应为空');
+  return encoding;
 }
 
 export async function director(settings, tool, imageBlob, { prompt, emotion, defry = 0 } = {}) {

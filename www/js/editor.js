@@ -34,6 +34,21 @@ function translateChip(chip) {
   return '';
 }
 
+function positionAutocomplete(list) {
+  const box = list.parentElement?.getBoundingClientRect();
+  if (!box?.width) return;
+  const editor = list.closest('.prompt-editor')?.getBoundingClientRect();
+  const viewport = document.documentElement.clientWidth;
+  // Keep an 8px screen margin where it doesn't make the list narrower than the input.
+  const left = Math.max(0, Math.min(8, box.left), editor?.left ?? 0);
+  const right = Math.min(viewport, Math.max(viewport - 8, box.right), editor?.right ?? viewport);
+  const width = Math.min(Math.max(240, box.width), right - left);
+  list.style.left = `${Math.max(left, Math.min(box.left, right - width)) - box.left}px`;
+  list.style.width = `${width}px`;
+}
+
+window.addEventListener('resize', () => document.querySelectorAll('.ac-list.show').forEach(positionAutocomplete));
+
 export function autocomplete(input, onPick, { limit = 8, extra = null } = {}) {
   const list = h('div.ac-list');
   let items = [];
@@ -55,6 +70,7 @@ export function autocomplete(input, onPick, { limit = 8, extra = null } = {}) {
       ),
     );
     list.classList.toggle('show', items.length > 0);
+    if (items.length) positionAutocomplete(list);
   };
   const pick = (r) => {
     if (r.dbsearch) {
@@ -1195,6 +1211,8 @@ export function promptEditor(opts) {
       sel = new Set([...sel].filter((k) => k < chips.length));
       renderSelBar();
     }
+    const list = addWrap.querySelector('.ac-list.show');
+    if (list) positionAutocomplete(list);
   }
 
   let addWrap = null;

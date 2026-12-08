@@ -369,14 +369,14 @@ export const helpers = {
     const row = await db.get('vibes', await vibeCacheKey(ref, model));
     return row?.encoding || null;
   },
-  async vibeEncoding(ref, model) {
+  async vibeEncoding(ref, model, signal) {
     const lib = libraryVibe(ref, model);
     if (lib?.encoding) return lib.encoding;
     if (lib?.entry && lib.entry.imageKey) {
       // a library entry with its picture: encode once for this model and keep it in the entry
       const blob = await referenceBlob(lib.entry.imageKey);
       if (!blob) throw new nai.ApiError(`「${lib.entry.name}」的参考图不见了`);
-      const encoding = await nai.encodeVibe(state.settings, await nai.referenceImage(blob), model, ref.info ?? 1);
+      const encoding = await nai.encodeVibe(state.settings, await nai.referenceImage(blob), model, ref.info ?? 1, { signal });
       const key = MODEL_KEY[model];
       lib.entry.encodings = { ...(lib.entry.encodings || {}), [key]: { ...(lib.entry.encodings?.[key] || {}), ['i' + (ref.info ?? 1)]: { encoding, params: { information_extracted: ref.info ?? 1 } } } };
       await saveMaterial(lib.entry);
@@ -388,7 +388,7 @@ export const helpers = {
     const blob = await referenceBlob(ref.key);
     if (!blob) throw new nai.ApiError('Vibe 参考图不见了，请重新添加');
     const image = await nai.referenceImage(blob);
-    const encoding = await nai.encodeVibe(state.settings, image, model, ref.info ?? 1);
+    const encoding = await nai.encodeVibe(state.settings, image, model, ref.info ?? 1, { signal });
     await db.put('vibes', { id: k, encoding, createdAt: Date.now() });
     return encoding;
   },
@@ -607,7 +607,7 @@ async function run() {
       queueChanged();
       currentAbort = new AbortController();
       try {
-        const built = await nai.buildRequest(job.draft, helpers, { seed: job.seed ?? undefined });
+        const built = await nai.buildRequest(job.draft, helpers, { seed: job.seed ?? undefined, signal: currentAbort.signal });
         job.seedUsed = built.seed;
         const png = await nai.generate(state.settings, built.request, { signal: currentAbort.signal });
         const record = await addImage(png, {

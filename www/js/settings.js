@@ -145,7 +145,7 @@ export function settingsView() {
                 ),
               ),
               h('div.field', {}, h('label', {}, 'Key'), h('div.input-row', {}, relayKey, eye(relayKey))),
-              h('p.help', {}, '中转站是第三方服务，额度和可用功能以中转站为准；它能看到你发送的提示词和图片。Vibe 编码、导演工具一般不可用。'),
+              h('p.help', {}, '中转站是第三方服务，额度和可用功能以中转站为准；它能看到你发送的提示词和图片。Vibe 编码要看中转站是否支持；导演工具不可用。'),
             ],
       ),
       aiCard(render, eye),
